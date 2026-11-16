@@ -211,10 +211,28 @@ def evaluate_events(
                 "inference_time_s": inference_time,
             }
             records.append(record)
+
+            # Reconstruct the hydraulic active-domain mask from the canonical
+            # PT DEM channel using the same definition as dataset conversion:
+            # the maximum DEM value is the artificial barrier elevation used
+            # for inactive cells.
+            source_tensor = torch.load(event_path, map_location="cpu")
+            if not isinstance(source_tensor, torch.Tensor):
+                raise TypeError(
+                    f"Expected PT tensor for {event_path.name}, "
+                    f"got {type(source_tensor).__name__}"
+                )
+
+            dem_values = source_tensor[..., 4]
+            first_dem = dem_values[..., 0]
+            barrier_elevation = float(first_dem.max().item())
+            active_mask = first_dem != barrier_elevation
+
             arrays[event_id] = {
                 "target_depth": target[0, ..., 0].cpu().numpy(),
                 "predicted_depth": prediction[0, ..., 0].cpu().numpy(),
                 "validity_mask": depth_valid.cpu().numpy(),
+                "active_mask": active_mask.cpu().numpy(),
             }
     return records, arrays
 
@@ -257,7 +275,7 @@ def map_axis(ax: plt.Axes, extent: tuple[float, float, float, float]) -> None:
 
 def masked_depth_arrays(event: dict[str, np.ndarray], dem: np.ma.MaskedArray) -> tuple[np.ma.MaskedArray, ...]:
     hydraulic_valid = event["validity_mask"].all(axis=-1)
-    valid = hydraulic_valid & ~np.ma.getmaskarray(dem)
+    valid = hydraulic_valid & event["active_mask"]
     target_max = np.max(event["target_depth"], axis=-1)
     predicted_max = np.max(event["predicted_depth"], axis=-1)
     return (
@@ -270,24 +288,143 @@ def masked_depth_arrays(event: dict[str, np.ndarray], dem: np.ma.MaskedArray) ->
 
 def plot_max_depth(
     path: Path, event_id: str, target: np.ma.MaskedArray, predicted: np.ma.MaskedArray,
-    error: np.ma.MaskedArray, extent: tuple[float, float, float, float]
+    error: np.ma.MaskedArray, dem: np.ma.MaskedArray,
+    extent: tuple[float, float, float, float]
 ) -> None:
-    shared_max = max(float(target.max()), float(predicted.max()), np.finfo(float).eps)
-    error_max = max(float(error.max()), np.finfo(float).eps)
-    fig, axes = plt.subplots(1, 3, figsize=(15, 5), constrained_layout=True)
-    images = []
-    for ax, values, title in zip(
-        axes, (target, predicted, error),
-        ("CityCAT maximum water depth", "DNO maximum water depth", "Absolute maximum-depth error"),
-    ):
-        vmax = error_max if values is error else shared_max
-        image = ax.imshow(values, origin="upper", extent=extent, vmin=0, vmax=vmax)
-        images.append(image)
-        ax.set_title(title)
-        map_axis(ax, extent)
-    fig.colorbar(images[0], ax=axes[:2], label="Water depth (m)", shrink=0.82)
-    fig.colorbar(images[2], ax=axes[2], label="Absolute error (m)", shrink=0.82)
-    fig.suptitle(f"Maximum depth comparison — event {event_id}")
+    """Plot standardised maximum-depth and error maps."""
+
+    dry_threshold_m = 0.01
+    depth_vmax_m = 0.60
+    error_vmax_m = 0.55
+
+    depth_cmap = plt.get_cmap("Blues").copy()
+    depth_cmap.set_bad((1, 1, 1, 0))
+
+    error_cmap = plt.get_cmap("Reds").copy()
+    error_cmap.set_bad((1, 1, 1, 0))
+
+    # Visual catchment footprint comes from the DEM.
+    catchment_mask = ~np.ma.getmaskarray(dem)
+
+    fig, axes = plt.subplots(
+        1, 3,
+        figsize=(14.5, 4.8),
+        constrained_layout=True,
+        sharex=True,
+        sharey=True,
+    )
+
+    # Draw the full catchment first, including hydraulically inactive
+    # barriers/buildings, so they do not appear as distracting white holes.
+    catchment = np.ma.masked_where(
+        ~catchment_mask,
+        np.ones(catchment_mask.shape, dtype=float),
+    )
+
+    for ax in axes:
+        ax.imshow(
+            catchment,
+            origin="upper",
+            extent=extent,
+            aspect="equal",
+            cmap=ListedColormap(["#F3E8CF"]),
+            interpolation="nearest",
+        )
+
+    # Show only wet depth cells over the beige catchment.
+    target_shown = np.ma.masked_where(
+        np.ma.getmaskarray(target) | (target < dry_threshold_m),
+        target,
+    )
+    predicted_shown = np.ma.masked_where(
+        np.ma.getmaskarray(predicted) | (predicted < dry_threshold_m),
+        predicted,
+    )
+
+    target_image = axes[0].imshow(
+        target_shown,
+        origin="upper",
+        extent=extent,
+        aspect="equal",
+        cmap=depth_cmap,
+        vmin=0.0,
+        vmax=depth_vmax_m,
+        interpolation="nearest",
+    )
+
+    axes[1].imshow(
+        predicted_shown,
+        origin="upper",
+        extent=extent,
+        aspect="equal",
+        cmap=depth_cmap,
+        vmin=0.0,
+        vmax=depth_vmax_m,
+        interpolation="nearest",
+    )
+
+    # Error is shown only where CityCAT or DNO predicts wet conditions.
+    wet_union = (
+        (~np.ma.getmaskarray(target) & (target >= dry_threshold_m))
+        | (~np.ma.getmaskarray(predicted) & (predicted >= dry_threshold_m))
+    )
+
+    error_shown = np.ma.masked_where(
+        (~wet_union) | np.ma.getmaskarray(error),
+        error,
+    )
+
+    error_image = axes[2].imshow(
+        error_shown,
+        origin="upper",
+        extent=extent,
+        aspect="equal",
+        cmap=error_cmap,
+        vmin=0.0,
+        vmax=error_vmax_m,
+        interpolation="nearest",
+    )
+
+    axes[0].set_title("CityCAT maximum water depth")
+    axes[1].set_title("DNO maximum water depth")
+    axes[2].set_title("Absolute maximum-depth error")
+
+    for column, ax in enumerate(axes):
+        ax.set_xlim(extent[0], extent[1])
+        ax.set_ylim(extent[2], extent[3])
+        ax.set_xlabel("Easting (m)")
+        ax.tick_params(axis="both", labelsize=8)
+
+        if column == 0:
+            ax.set_ylabel("Northing (m)")
+        else:
+            ax.tick_params(axis="y", labelleft=False)
+
+    depth_cbar = fig.colorbar(
+        target_image,
+        ax=axes[:2],
+        orientation="vertical",
+        fraction=0.035,
+        pad=0.02,
+        extend="max",
+    )
+    depth_cbar.set_label("Water depth (m)")
+
+    error_cbar = fig.colorbar(
+        error_image,
+        ax=axes[2],
+        orientation="vertical",
+        fraction=0.07,
+        pad=0.02,
+        extend="max",
+    )
+    error_cbar.set_label("Absolute error (m)")
+
+    fig.suptitle(
+        f"Maximum depth comparison — {event_id}",
+        fontsize=14,
+    )
+
     fig.savefig(path, dpi=300)
     plt.close(fig)
 
@@ -322,7 +459,7 @@ def plot_temporal(
     extent: tuple[float, float, float, float]
 ) -> None:
     """Plot standardised temporal water-depth snapshots for CityCAT and DNO."""
-    spatial_valid = event["validity_mask"].all(axis=-1) & ~np.ma.getmaskarray(dem)
+    spatial_valid = event["validity_mask"].all(axis=-1) & event["active_mask"]
 
     # Common visualisation contract used for Stockbridge model comparisons.
     dry_threshold_m = 0.01
@@ -338,8 +475,10 @@ def plot_temporal(
         constrained_layout=True,
     )
 
-    cmap = plt.get_cmap("viridis").copy()
-    cmap.set_bad("white")
+    cmap = plt.get_cmap("Blues").copy()
+    # Masked/dry water cells must be transparent so the beige
+    # catchment background remains visible underneath.
+    cmap.set_bad((1, 1, 1, 0))
 
     image = None
 
@@ -349,13 +488,33 @@ def plot_temporal(
         for row, key in enumerate(("target_depth", "predicted_depth")):
             values = event[key][..., index]
 
-            # Mask cells outside the valid terrain and cells considered dry.
+            ax = axes[row, column]
+
+            # Base layer: show the valid catchment in a light beige colour.
+            # Catchment/background is defined by the DEM footprint, not by
+            # the hydraulic active-cell mask. This preserves the full
+            # Stockbridge catchment outline behind the water predictions.
+            catchment_mask = ~np.ma.getmaskarray(dem)
+            catchment = np.ma.masked_where(
+                ~catchment_mask,
+                np.ones_like(values),
+            )
+            ax.imshow(
+                catchment,
+                origin="upper",
+                extent=extent,
+                aspect="equal",
+                cmap=ListedColormap(["#F3E8CF"]),
+                interpolation="nearest",
+            )
+
+            # Water layer: dry cells remain transparent so the catchment
+            # background stays visible.
             shown = np.ma.masked_where(
                 (~spatial_valid) | (~np.isfinite(values)) | (values < dry_threshold_m),
                 values,
             )
 
-            ax = axes[row, column]
             image = ax.imshow(
                 shown,
                 origin="upper",
@@ -480,7 +639,8 @@ def main() -> None:
 
     plot_max_depth(
         args.output_dir / "dno_max_depth_comparison.png", representative_id,
-        target_max, predicted_max, absolute_error, dem_info["extent"],
+        target_max, predicted_max, absolute_error,
+        dem_info["array"], dem_info["extent"],
     )
     for threshold, filename in zip(
         THRESHOLDS,
@@ -501,6 +661,7 @@ def main() -> None:
         target_depth=representative["target_depth"],
         predicted_depth=representative["predicted_depth"],
         validity_mask=representative["validity_mask"],
+        active_mask=representative["active_mask"],
         target_max_depth=target_max.filled(np.nan),
         predicted_max_depth=predicted_max.filled(np.nan),
         absolute_max_depth_error=absolute_error.filled(np.nan),

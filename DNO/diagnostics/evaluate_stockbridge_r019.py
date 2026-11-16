@@ -51,12 +51,27 @@ def run_r019_inference(
 ):
     """Run DNO inference for R019 using the original dataset preprocessing."""
 
+    # Load checkpoint first to reproduce the training rainfall scaling.
+    checkpoint = torch.load(checkpoint_path, map_location=device)
+
+    if not isinstance(checkpoint, dict) or "state_dict" not in checkpoint:
+        raise ValueError("Checkpoint must contain a state_dict")
+
+    # Older checkpoints did not store rainfall scaling.
+    rain_input_scale = float(checkpoint.get("rain_input_scale", 1.0))
+
+    if not np.isfinite(rain_input_scale) or rain_input_scale <= 0:
+        raise ValueError(f"Invalid rain_input_scale: {rain_input_scale}")
+
+    print(f"rain_input_scale: {rain_input_scale:g}")
+
     dataset = flood_data(
         path_root=event_path.parent,
         train=False,
         strategy="oneshot",
         T_in=T_IN,
         T_out=T_OUT,
+        rain_input_scale=rain_input_scale,
     )
 
     matches = [
@@ -97,16 +112,6 @@ def run_r019_inference(
         pad=False,
         factor=1,
     ).to(device)
-
-    checkpoint = torch.load(
-        checkpoint_path,
-        map_location=device,
-    )
-
-    if "state_dict" not in checkpoint:
-        raise KeyError(
-            f"Checkpoint does not contain 'state_dict': {checkpoint_path}"
-        )
 
     model.load_state_dict(checkpoint["state_dict"])
     model.eval()
