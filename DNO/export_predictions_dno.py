@@ -65,7 +65,8 @@ import torch  # noqa: E402
 from DNO.evaluate_stockbridge_dno import (  # noqa: E402
     T_IN, T_OUT, evaluate_events, resolve_rain_input_scale, select_device)
 from DNO.models.DNO import DNO  # noqa: E402
-from DNO.utils25 import critical_success_index, flood_data  # noqa: E402
+from DNO.utils25 import (critical_success_index, domain_config_from_checkpoint, flood_data,  # noqa: E402
+                         num_input_channels)
 
 SHAPE = (T_OUT, 305, 326)
 REPRODUCED = ["depth_rmse_m", "depth_mae_m", "csi_0.01m", "csi_0.10m", "csi_0.50m", "max_predicted_depth_m"]
@@ -104,14 +105,17 @@ def git_commit():
         return None
 
 
-def evaluator_metrics(pred_depth: np.ndarray, target_depth: np.ndarray) -> dict:
-    """DNO evaluator depth metrics (evaluate_events) on (Y, X, 24) arrays, full raster, its own functions."""
+def evaluator_metrics(pred_depth: np.ndarray, target_depth: np.ndarray, valid: np.ndarray | None = None) -> dict:
+    """DNO evaluator depth metrics (evaluate_events) on (Y, X, 24) arrays, its own functions: RMSE, MAE and
+    maximum over the validity-mask cells (all cells for checkpoints without loss_mask=active), CSI on the
+    full raster."""
     pred = torch.from_numpy(pred_depth)
     target = torch.from_numpy(target_depth)
-    diff = pred - target
+    v = torch.ones_like(pred, dtype=torch.bool) if valid is None else torch.from_numpy(valid)
+    diff = pred[v] - target[v]
     out = {"depth_rmse_m": float(torch.sqrt(torch.mean(diff.square()))),
            "depth_mae_m": float(torch.mean(torch.abs(diff))),
-           "max_predicted_depth_m": float(torch.max(pred))}
+           "max_predicted_depth_m": float(torch.max(pred[v]))}
     for thr, name in ((0.01, "csi_0.01m"), (0.10, "csi_0.10m"), (0.50, "csi_0.50m")):
         out[name] = float(critical_success_index(pred.reshape(1, -1, 1), target.reshape(1, -1, 1), thr))
     return out
@@ -144,15 +148,21 @@ def main(argv=None):
 
     checkpoint = torch.load(args.checkpoint, map_location=device)
     rain_input_scale = resolve_rain_input_scale(checkpoint, None)
+    domain = domain_config_from_checkpoint(checkpoint)  # original defaults for checkpoints without the keys
     dataset = flood_data(path_root=str(valid_dir), T_in=T_IN, T_out=T_OUT, train=False, strategy="oneshot",
-                         rain_input_scale=rain_input_scale)
+                         rain_input_scale=rain_input_scale, **domain)
     loaded = [Path(p).stem for p in dataset.data]
     assert loaded == sorted(loaded, key=lambda n: [int(x) if x.isdigit() else x for x in re.split(r"(\d+)", n)])
     assert set(loaded) == set(valid_ids) and not test_ids & set(loaded), "flood_data selected non-valid events"
-    model = DNO(num_channels=5, width=10, initial_step=1, pad=False, factor=1).to(device)
+    n_in = num_input_channels(domain["mask_channel"])
+    if checkpoint.get("num_input_channels") is not None:
+        assert int(checkpoint["num_input_channels"]) == n_in, (checkpoint["num_input_channels"], n_in)
+    model = DNO(num_channels=n_in, width=10, initial_step=1, pad=False, factor=1).to(device)
     model.load_state_dict(checkpoint["state_dict"], strict=True)
     model.eval()
-    print(f"DNO epoch {checkpoint['epoch']} | rain_input_scale {rain_input_scale:g} | device {device} | "
+    print(f"DNO epoch {checkpoint['epoch']} | rain_input_scale {rain_input_scale:g} | "
+          f"dem_norm {domain['dem_norm']} | mask_channel {domain['mask_channel']} | loss_mask {domain['loss_mask']} | "
+          f"device {device} | "
           f"{len(loaded)} valid events", flush=True)
 
     records, arrays = evaluate_events(model, dataset, device, (SHAPE[1], SHAPE[2]))
@@ -179,8 +189,9 @@ def main(argv=None):
                 (back[:, ~active] != 0).any():
             c_bad.append(eid)
         # (b) evaluator metrics from the raw prediction (must equal its records) and from the file
-        raw_m = evaluator_metrics(pred, target)
-        npy_m = evaluator_metrics(np.transpose(back, (1, 2, 0)).copy(), target)
+        valid_cells = arr["validity_mask"]
+        raw_m = evaluator_metrics(pred, target, valid_cells)
+        npy_m = evaluator_metrics(np.transpose(back, (1, 2, 0)).copy(), target, valid_cells)
         diffs_raw = {k: rel(raw_m[k], rec_by_id[eid][k]) for k in REPRODUCED}
         diffs_npy = {k: rel(npy_m[k], rec_by_id[eid][k]) for k in REPRODUCED}
         if any(d > (args.tolerance if k in ("depth_rmse_m", "depth_mae_m") else 0.0)
@@ -190,6 +201,7 @@ def main(argv=None):
             worst_b[k] = max(worst_b[k], diffs_raw[k])
             worst_npy[k] = max(worst_npy[k], diffs_npy[k])
         report["events"][eid] = {
+            "relative_lp_loss": rec_by_id[eid]["relative_lp_loss"],
             "evaluator": {k: rec_by_id[eid][k] for k in REPRODUCED},
             "from_raw_prediction": raw_m, "from_exported_file": npy_m,
             "inactive_cells_predicted": {"max_abs_m": float(np.abs(inactive_values).max()),
@@ -211,6 +223,20 @@ def main(argv=None):
             "max_relative_diff": worst_npy},
         "c_format": {"ok": not c_bad, "failed": c_bad},
     }
+    mean_lp = float(np.mean([rec_by_id[e]["relative_lp_loss"] for e in loaded]))
+    ckpt_best = checkpoint.get("best_valid_loss")
+    run_nvalid = (checkpoint.get("args") or {}).get("nvalid") if isinstance(checkpoint, dict) else None
+    n_cmp = min(int(run_nvalid), len(loaded)) if run_nvalid and int(run_nvalid) > 0 else len(loaded)
+    mean_lp_run = float(np.mean([rec_by_id[e]["relative_lp_loss"] for e in loaded[:n_cmp]]))
+    report["valid_loss"] = {
+        "mean_relative_lp_loss_exporter_all": mean_lp,
+        "mean_relative_lp_loss_exporter_run_nvalid": mean_lp_run, "run_nvalid_events": loaded[:n_cmp],
+        "checkpoint_best_valid_loss": ckpt_best,
+        "abs_diff": None if ckpt_best is None else abs(mean_lp_run - float(ckpt_best)),
+        "note": "DNO_main's valid loss is the mean over its first nvalid naturally sorted valid events; same "
+                "masked definition (prediction and target * validity mask, LpLoss over H, Vx, Vy)"}
+    print(f"Valid relative Lp: mean over all {len(loaded)} events {mean_lp:.6f} | over the run's {n_cmp} valid "
+          f"events {mean_lp_run:.6f} | checkpoint best_valid_loss {ckpt_best}", flush=True)
     ok = all(v["ok"] in (True, None) for v in report["checks"].values())
     meta = {
         "model": args.model_name, "run_id": args.run_id, "split": "valid", "event_ids": loaded,
@@ -220,12 +246,17 @@ def main(argv=None):
         "format": "float32 .npy, (24, 305, 326) = (T1..T24, y, x), H in m; inactive cells 0",
         "preprocessing": {
             "inputs": "utils25.flood_data oneshot, T_in=1, T_out=24: [H, Vx, Vy] at T0 repeated over the 24 "
-                      "output steps; rainfall log(1 + rain_input_scale * p / 0.01) / 10 at T1..T24; DEM with "
-                      "NaN -> max + 30, torch.nn.functional.normalize",
+                      "output steps; rainfall log(1 + rain_input_scale * p / 0.01) / 10 at T1..T24; DEM per "
+                      "dem_norm (row_l2: NaN -> max + 30, torch.nn.functional.normalize; global_active: "
+                      "nearest-active fill, min-max on active cells with dem_constants); active mask channel "
+                      "if mask_channel",
             "rain_input_scale": rain_input_scale,
-            "model": "DNO(num_channels=5, width=10, initial_step=1, pad=False, factor=1)",
+            "dem_norm": domain["dem_norm"], "mask_channel": domain["mask_channel"],
+            "loss_mask": domain["loss_mask"], "dem_constants": domain["dem_constants"],
+            "model": f"DNO(num_channels={n_in}, width=10, initial_step=1, pad=False, factor=1)",
             "output": "channel 0 (H) of the DNO output at T1..T24 (target pde[..., 1:25, :3]); "
-                      "prediction * validity mask as in DNO_main.py (mask = ~isnan(target), all True here)",
+                      "prediction * validity mask as in DNO_main.py (mask = ~isnan(target), all True here; "
+                      "with loss_mask=active also * active mask, so inactive cells are exactly 0)",
             "exporter": "inactive cells set to 0 (DNO predicts nonzero values there); no clamp, negatives kept; "
                         "Vx, Vy not exported",
         },

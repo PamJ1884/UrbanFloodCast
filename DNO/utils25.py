@@ -48,9 +48,98 @@ def _validate_oneshot_tensor(
         )
 
 
+################################################################
+# Optional domain handling (all off by default = original behaviour)
+################################################################
+DEM_NORMS = ("row_l2", "global_active")
+LOSS_MASKS = ("none", "active")
+# Defaults that reproduce the original preprocessing; a checkpoint without
+# these keys was trained with them.
+DOMAIN_DEFAULTS = {"dem_norm": "row_l2", "mask_channel": False, "loss_mask": "none", "dem_constants": None}
+
+
+def active_mask_from_dem(dem2d):
+    """Active cells A = dem < dem.max() (the raster maximum is the inactive fill value)."""
+    return dem2d < dem2d.max()
+
+
+def mask_sha256(mask):
+    import hashlib
+    return hashlib.sha256(np.ascontiguousarray(np.asarray(mask, dtype=np.uint8)).tobytes()).hexdigest()
+
+
+def dem_global_constants(dem2d, expected_active=None):
+    """One pair of min-max constants on the active cells of a (Y, X) DEM (raw elevation, m)."""
+    dem2d = torch.as_tensor(dem2d)
+    A = active_mask_from_dem(dem2d)
+    n_active = int(A.sum())
+    if expected_active is not None and n_active != int(expected_active):
+        raise ValueError(f"{n_active} active cells (dem < dem.max()), expected {expected_active}")
+    z = dem2d[A].double()
+    return {"z_min_A": float(z.min()), "z_max_A": float(z.max()), "n_active": n_active,
+            "mask_sha256": mask_sha256(A.numpy()), "shape": list(dem2d.shape)}
+
+
+def dem_global_active(dem2d, constants):
+    """Inactive cells take the elevation of the nearest active cell (scipy EDT indices), then
+    z' = (z - z_min_A) / (z_max_A - z_min_A) with the stored constants. Returns (z' (Y, X) float32, A)."""
+    from scipy import ndimage
+    dem = np.asarray(dem2d, dtype=np.float64)
+    A = dem < dem.max()
+    if int(A.sum()) != constants["n_active"] or mask_sha256(A) != constants["mask_sha256"]:
+        raise ValueError("active mask of this event differs from the stored reference mask")
+    if float(dem[A].min()) != constants["z_min_A"] or float(dem[A].max()) != constants["z_max_A"]:
+        raise ValueError("active-cell DEM range of this event differs from the stored constants")
+    _, (iy, ix) = ndimage.distance_transform_edt(~A, return_indices=True)
+    filled = dem[iy, ix]
+    zn = (filled - constants["z_min_A"]) / (constants["z_max_A"] - constants["z_min_A"])
+    return torch.from_numpy(zn.astype(np.float32)), torch.from_numpy(A)
+
+
+def domain_config_from_checkpoint(checkpoint):
+    """Domain-handling options stored in a checkpoint; missing keys mean the original defaults."""
+    cfg = dict(DOMAIN_DEFAULTS)
+    if isinstance(checkpoint, dict):
+        for k in cfg:
+            if checkpoint.get(k) is not None:
+                cfg[k] = checkpoint[k]
+    cfg["mask_channel"] = bool(cfg["mask_channel"])
+    assert cfg["dem_norm"] in DEM_NORMS and cfg["loss_mask"] in LOSS_MASKS, cfg
+    if cfg["dem_norm"] == "global_active" and not cfg["dem_constants"]:
+        raise ValueError("checkpoint uses dem_norm=global_active but stores no dem_constants")
+    return cfg
+
+
+def num_input_channels(mask_channel):
+    """Model input channels: H, Vx, Vy, rainfall, DEM (+ active mask)."""
+    return 5 + int(bool(mask_channel))
+
+
+def masked_relative_loss(lploss, pred, target, mask, n_out):
+    """DNO_main's loss: prediction and target multiplied by the validity mask, then the relative Lp
+    per channel. With loss_mask=active the mask is zero on inactive cells, so numerator and
+    denominator only see active cells and the prediction is exactly 0 there.
+    Returns (loss, masked prediction)."""
+    pred = pred * mask
+    loss = lploss(pred.reshape(len(pred), -1, n_out), (target * mask).reshape(len(target), -1, n_out))
+    return loss, pred
+
+
 class flood_data(torch.utils.data.Dataset):
     def __init__(self, path_root, T_in, T_out=None, train=True, strategy="markov", std=0.0,
-                 rain_input_scale=1.0):
+                 rain_input_scale=1.0, dem_norm="row_l2", mask_channel=False, loss_mask="none",
+                 dem_constants=None):
+        if dem_norm not in DEM_NORMS or loss_mask not in LOSS_MASKS:
+            raise ValueError(f"dem_norm {dem_norm!r} / loss_mask {loss_mask!r} not in {DEM_NORMS} / {LOSS_MASKS}")
+        self.dem_norm = dem_norm
+        self.mask_channel = bool(mask_channel)
+        self.loss_mask = loss_mask
+        self.dem_constants = dem_constants
+        self.domain_options = dem_norm != "row_l2" or self.mask_channel or loss_mask != "none"
+        if self.domain_options and strategy != "oneshot":
+            raise NotImplementedError("dem_norm/mask_channel/loss_mask are implemented for strategy=oneshot only")
+        if dem_norm == "global_active" and not dem_constants:
+            raise ValueError("dem_norm=global_active needs dem_constants (see dem_global_constants)")
         self.markov = strategy == "markov"
         self.teacher_forcing = strategy == "teacher_forcing"
         self.one_shot = strategy == "oneshot"
@@ -134,20 +223,36 @@ class flood_data(torch.utils.data.Dataset):
                 p = pde[..., self.T_in:(self.T_in + self.T_out), 3:4]
                 x2 = self.rain_transform(p)
                 x2 = torch.unsqueeze(x2, dim = -1)
-                z = pde[..., self.T_in:(self.T_in + self.T_out), 4:5]
-                max_z = z.max()
-                z_value = max_z + 30.0
-                z = torch.nan_to_num(z, nan=z_value)
-                x3 = torch.nn.functional.normalize(z)
-                x3 = torch.unsqueeze(x3, dim=-1)
+                if self.dem_norm == "row_l2":
+                    z = pde[..., self.T_in:(self.T_in + self.T_out), 4:5]
+                    max_z = z.max()
+                    z_value = max_z + 30.0
+                    z = torch.nan_to_num(z, nan=z_value)
+                    x3 = torch.nn.functional.normalize(z)
+                    x3 = torch.unsqueeze(x3, dim=-1)
+                active = None
+                if self.domain_options:
+                    dem_t = pde[..., :, 4]
+                    if not bool(torch.all(dem_t == dem_t[..., :1])):
+                        raise ValueError(f"DEM varies in time in {pde_path}")
+                    if self.dem_norm == "global_active":
+                        zn, active = dem_global_active(dem_t[..., 0].numpy(), self.dem_constants)
+                        x3 = zn[:, :, None, None, None].expand(-1, -1, self.T_out, 1, 1).clone()
+                    else:
+                        active = active_mask_from_dem(dem_t[..., 0])
                 x = torch.cat((x1, x2), dim=-1)
                 x = torch.cat((x, x3), dim=-1)
+                if self.mask_channel:
+                    a_ch = active.to(x.dtype)[:, :, None, None, None].expand(-1, -1, self.T_out, 1, 1)
+                    x = torch.cat((x, a_ch), dim=-1)
                 # x = x.unsqueeze(-3).repeat([1, 1, self.T_out, 1, 1])
                 y = pde[..., self.T_in:(self.T_in + self.T_out), :3]
                 mask_y = (y[..., 0:1] == 0.0)
                 y[..., 1:2][mask_y] = 0.0
                 y[..., 2:3][mask_y] = 0.0
                 mask_tensor = ~torch.isnan(y)
+                if self.loss_mask == "active":
+                    mask_tensor = mask_tensor & active[:, :, None, None]
                 y = torch.nan_to_num(y, nan=0.0)
             else:
                 x = pde[..., (self.T_in - self.num_hist):self.T_in, :3]

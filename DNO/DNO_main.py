@@ -35,6 +35,8 @@ from models.DNO import DNO # DNO-3
 
 
 from utils25 import flood_data, LpLoss, nse, corr, critical_success_index
+from utils25 import (DEM_NORMS, LOSS_MASKS, dem_global_constants, masked_relative_loss,
+                     num_input_channels)
 
 import scipy
 import numpy as np
@@ -216,8 +218,37 @@ parser.add_argument(
     required=True,
     help="Root directory containing train, valid, and test PT folders",
 )
+# Domain handling (defaults = original behaviour; values are saved in the checkpoint)
+parser.add_argument("--dem_norm", choices=DEM_NORMS, default="row_l2",
+                    help="row_l2: torch.nn.functional.normalize(z) as in the original code (divides each grid row by "
+                         "its L2 norm along x); global_active: inactive cells (dem == dem.max()) filled with the "
+                         "nearest active elevation, then one min-max pair computed on the active cells")
+parser.add_argument("--mask_channel", action="store_true",
+                    help="add the active mask (1 active / 0 inactive) as an extra input channel")
+parser.add_argument("--loss_mask", choices=LOSS_MASKS, default="none",
+                    help="active: loss per channel over active cells only and prediction * mask (exact 0 on "
+                         "inactive cells) in training, validation and inference")
+parser.add_argument("--skip_test_eval", action="store_true",
+                    help="never load the test split (no inspection, no dataset, no test metrics)")
+parser.add_argument("--lr_schedule_epochs", type=int, default=None,
+                    help="cosine schedule length in epochs (T_max = this * batches per epoch, stepped per "
+                         "batch); default: --epochs, i.e. the learning rate reaches 0 at the last batch")
+parser.add_argument("--open_log", type=str, default=None,
+                    help="write the path of every .pt file opened by this process to this file")
+parser.add_argument("--expected_active", type=int, default=None,
+                    help="assert this number of active cells when computing the global DEM constants")
 
 args = parser.parse_args()
+
+if args.open_log:
+    import sys as _sys
+    _open_log = open(args.open_log, "w", buffering=1)
+
+    def _log_pt_opens(event, event_args):
+        if event == "open" and event_args and str(event_args[0]).lower().endswith(".pt"):
+            _open_log.write(f"{event_args[0]}\n")
+
+    _sys.addaudithook(_log_pt_opens)
 
 assert args.model_type in ["FNO2d", "FNO2d_aug",
                            "FNO3d", "FNO3d_aug",
@@ -243,11 +274,10 @@ Path_train = data_root / "train"
 Path_valid = data_root / "valid"
 Path_test = data_root / "test"
 
-for split_name, split_path in {
-    "train": Path_train,
-    "valid": Path_valid,
-    "test": Path_test,
-}.items():
+split_paths = {"train": Path_train, "valid": Path_valid}
+if not args.skip_test_eval:
+    split_paths["test"] = Path_test
+for split_name, split_path in split_paths.items():
     if not split_path.is_dir():
         raise FileNotFoundError(
             f"Missing '{split_name}' dataset directory: {split_path}"
@@ -260,24 +290,21 @@ T_in = 1 # number of input times
 T = args.T
 T_super = 4 * T # prediction temporal super res
 d = 2 # spatial res
-num_channels = 5
+pt_channels = 5  # channels stored in the PT files: H, Vx, Vy, rainfall, DEM
+num_channels = num_input_channels(args.mask_channel)  # model input channels (5, or 6 with --mask_channel)
 num_channels_y = 3
 
 reference_tensors = {}
-for split_name, split_path in {
-    "train": Path_train,
-    "valid": Path_valid,
-    "test": Path_test,
-}.items():
+for split_name, split_path in split_paths.items():
     reference_tensors[split_name] = inspect_split_tensor(
         split_name,
         split_path,
         expected_timesteps=T_in + T,
-        expected_channels=num_channels,
+        expected_channels=pt_channels,
     )
 
 train_reference_path, inferred_shape = reference_tensors["train"]
-for split_name in ("valid", "test"):
+for split_name in [s for s in ("valid", "test") if s in reference_tensors]:
     split_path, split_shape = reference_tensors[split_name]
     if split_shape != inferred_shape:
         raise ValueError(
@@ -368,21 +395,40 @@ man_path = 'Path/to/moa_rough.tif'
 
 
 
+# Global DEM constants (only for --dem_norm global_active): computed once from the first naturally
+# sorted train file; every event is checked against them (same active mask and DEM range).
+dem_constants = None
+if args.dem_norm == "global_active":
+    _dem_ref_path = naturally_sorted_pt_files(Path_train)[0]
+    _dem_ref = torch.load(_dem_ref_path, map_location="cpu")[..., 0, 4]
+    dem_constants = dem_global_constants(_dem_ref, expected_active=args.expected_active)
+    dem_constants["reference_file"] = _dem_ref_path.name
+    print(f"  global DEM constants: {dem_constants}")
+domain_kwargs = dict(dem_norm=args.dem_norm, mask_channel=args.mask_channel, loss_mask=args.loss_mask,
+                     dem_constants=dem_constants)
+print(f"  dem_norm: {args.dem_norm} | mask_channel: {args.mask_channel} | loss_mask: {args.loss_mask} | "
+      f"skip_test_eval: {args.skip_test_eval}")
+
 train_data = flood_data(path_root=Path_train, strategy=args.strategy, T_in=T_in, T_out=T, std=args.noise_std,
-                        rain_input_scale=args.rain_input_scale)
+                        rain_input_scale=args.rain_input_scale, **domain_kwargs)
 train_event_count = limit_dataset_events(train_data, args.ntrain, "train")
 ntrain = len(train_data)
 print('ntrain dataset samples', ntrain)
 valid_data = flood_data(path_root=Path_valid, train=False, strategy=args.strategy, T_in=T_in, T_out=T,
-                        rain_input_scale=args.rain_input_scale)
+                        rain_input_scale=args.rain_input_scale, **domain_kwargs)
 valid_event_count = limit_dataset_events(valid_data, args.nvalid, "valid")
 nvalid = len(valid_data)
 print('nvalid dataset samples', nvalid)
-test_data = flood_data(path_root=Path_test, train=False, strategy=args.strategy, T_in=T_in, T_out=T,
-                       rain_input_scale=args.rain_input_scale)
-test_event_count = limit_dataset_events(test_data, args.ntest, "test")
-ntest = len(test_data)
-print('ntest dataset samples', ntest)
+if args.skip_test_eval:
+    test_data = test_loader = None
+    test_event_count = ntest = 0
+    print('test split skipped (--skip_test_eval): no test file is listed or loaded')
+else:
+    test_data = flood_data(path_root=Path_test, train=False, strategy=args.strategy, T_in=T_in, T_out=T,
+                           rain_input_scale=args.rain_input_scale, **domain_kwargs)
+    test_event_count = limit_dataset_events(test_data, args.ntest, "test")
+    ntest = len(test_data)
+    print('ntest dataset samples', ntest)
 print(
     f"Selected event files: train={train_event_count}, "
     f"valid={valid_event_count}, test={test_event_count}"
@@ -390,7 +436,8 @@ print(
 
 train_loader = torch.utils.data.DataLoader(train_data, batch_size=batch_size, shuffle=True)
 valid_loader = torch.utils.data.DataLoader(valid_data, batch_size=batch_size, shuffle=False)
-test_loader = torch.utils.data.DataLoader(test_data, batch_size=batch_size, shuffle=False)
+if not args.skip_test_eval:
+    test_loader = torch.utils.data.DataLoader(test_data, batch_size=batch_size, shuffle=False)
 
 ################################################################
 # training and evaluation
@@ -409,8 +456,12 @@ if args.step:
     assert scheduler_gamma is not None, "gamma is None"
     scheduler = torch.optim.lr_scheduler.StepLR(optimizer, step_size=args.step_size, gamma=scheduler_gamma)
 else:
-    num_training_steps = epochs * len(train_loader)
+    lr_schedule_epochs = args.lr_schedule_epochs if args.lr_schedule_epochs is not None else epochs
+    num_training_steps = lr_schedule_epochs * len(train_loader)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=num_training_steps)
+    print(f"  cosine LR: T_max = {lr_schedule_epochs} epochs x {len(train_loader)} batches = "
+          f"{num_training_steps} scheduler steps (one per batch); lr reaches 0 at the last batch of epoch "
+          f"{lr_schedule_epochs - 1}")
 
 lploss = LpLoss(size_average=False)
 
@@ -472,10 +523,9 @@ for ep in range(epochs):
             loss /= yy.shape[-2]
         else:
             im = model(xx)
-            im = im * mask
             if args.strategy == "oneshot":
                 im = im.squeeze(-1)
-            loss = lploss(im.reshape(len(im), -1, num_channels_y), yy.reshape(len(yy), -1, num_channels_y))
+            loss, im = masked_relative_loss(lploss, im, yy, mask, num_channels_y)
 
         train_l2 += loss.item()
         optimizer.zero_grad()
@@ -504,9 +554,8 @@ for ep in range(epochs):
             yy = yy * mask
 
             pred = get_eval_pred(model=model, x=xx, strategy=args.strategy, T=T, times=eval_times).view(len(xx), Sy, Sx, T, num_channels_y)
-            pred = pred * mask
-
-            valid_l2 += lploss(pred.reshape(len(pred), -1, num_channels_y), yy.reshape(len(yy), -1, num_channels_y)).item()
+            valid_loss, pred = masked_relative_loss(lploss, pred, yy, mask, num_channels_y)
+            valid_l2 += valid_loss.item()
 
     t2 = default_timer()
     if args.verbose:
@@ -521,7 +570,15 @@ for ep in range(epochs):
         # torch.save(model.state_dict(), path_model)
         state_dict = model.state_dict()
         torch.save({'epoch': best_epoch, 'state_dict': state_dict,
-                    'rain_input_scale': args.rain_input_scale}, path_model)
+                    'rain_input_scale': args.rain_input_scale,
+                    # domain handling (absent in older checkpoints = original defaults)
+                    'dem_norm': args.dem_norm, 'mask_channel': bool(args.mask_channel),
+                    'loss_mask': args.loss_mask, 'dem_constants': dem_constants,
+                    'num_input_channels': num_channels,
+                    'lr_schedule_epochs': (args.lr_schedule_epochs if args.lr_schedule_epochs is not None
+                                           else epochs) if not args.step else None,
+                    'best_valid_loss': best_valid / nvalid,
+                    'args': vars(args)}, path_model)
     if args.early_stopping:
         if ep - best_epoch > args.early_stopping:
             break
@@ -549,7 +606,7 @@ total_time = 0
 sample_count = 0
 
 with torch.no_grad():
-    for xx, yy, mask in test_loader:
+    for xx, yy, mask in (test_loader if not args.skip_test_eval else []):
         xx = xx.to(device)
         yy = yy.to(device)
         mask = mask.to(device)
@@ -579,6 +636,8 @@ with torch.no_grad():
         test_csi_3 += critical_success_index(pred[..., 0:1].reshape(len(pred), -1, 1),
                                              yy[..., 0:1].reshape(len(yy), -1, 1), 0.5).item()
 
+if args.skip_test_eval:
+    ntest = float("nan")  # no test metric is computed; every Test_* field below is nan
 print('sample_count', sample_count)
 print('ntest', ntest)
 average_time_per_sample = total_time / sample_count if sample_count > 0 else 0

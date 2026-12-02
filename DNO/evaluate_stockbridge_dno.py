@@ -21,10 +21,12 @@ try:
     from torch.utils.data import DataLoader
 
     from DNO.models.DNO import DNO
-    from DNO.utils25 import LpLoss, corr, critical_success_index, flood_data, nse
+    from DNO.utils25 import (LpLoss, corr, critical_success_index, domain_config_from_checkpoint, flood_data,
+                             nse, num_input_channels)
 except ImportError as exc:
     torch = None
     DataLoader = DNO = LpLoss = corr = critical_success_index = flood_data = nse = None
+    domain_config_from_checkpoint = num_input_channels = None
     ML_IMPORT_ERROR: ImportError | None = exc
 else:
     ML_IMPORT_ERROR = None
@@ -127,10 +129,11 @@ def load_dem(path: Path) -> dict[str, Any]:
     }
 
 
-def validate_batch_shapes(x: torch.Tensor, y: torch.Tensor, mask: torch.Tensor) -> tuple[int, int]:
-    if x.ndim != 6 or tuple(x.shape[3:]) != (T_OUT, T_IN, 5):
+def validate_batch_shapes(x: torch.Tensor, y: torch.Tensor, mask: torch.Tensor,
+                          n_input_channels: int = 5) -> tuple[int, int]:
+    if x.ndim != 6 or tuple(x.shape[3:]) != (T_OUT, T_IN, n_input_channels):
         raise ValueError(
-            "Expected input dimensions [batch, height, width, 24, 1, 5], "
+            f"Expected input dimensions [batch, height, width, 24, 1, {n_input_channels}], "
             f"found {tuple(x.shape)}"
         )
     if y.ndim != 5 or tuple(y.shape[3:]) != (T_OUT, N_CHANNELS):
@@ -163,7 +166,8 @@ def evaluate_events(
             event_path = Path(dataset.data[event_index])
             event_id = event_path.stem
             x, target, mask = x.to(device), target.to(device), mask.to(device)
-            height, width = validate_batch_shapes(x, target, mask)
+            height, width = validate_batch_shapes(
+                x, target, mask, n_input_channels=5 + int(getattr(dataset, "mask_channel", False)))
             if (height, width) != dem_shape:
                 raise ValueError(
                     f"DEM shape {dem_shape} does not match tensor spatial shape "
@@ -611,7 +615,7 @@ def main() -> None:
 
     dataset = flood_data(
         path_root=args.test_dir, T_in=T_IN, T_out=T_OUT, train=False, strategy="oneshot",
-        rain_input_scale=rain_input_scale,
+        rain_input_scale=rain_input_scale, **domain_config_from_checkpoint(checkpoint),
     )
     if len(dataset.data) == 0:
         raise ValueError(f"No test PT events found in {args.test_dir}")
@@ -619,7 +623,8 @@ def main() -> None:
 
     if not isinstance(checkpoint["state_dict"], dict):
         raise TypeError("Checkpoint 'state_dict' must be a state dictionary")
-    model = DNO(num_channels=5, width=10, initial_step=1, pad=False, factor=1).to(device)
+    model = DNO(num_channels=num_input_channels(domain_config_from_checkpoint(checkpoint)["mask_channel"]),
+                width=10, initial_step=1, pad=False, factor=1).to(device)
     try:
         model.load_state_dict(checkpoint["state_dict"], strict=True)
     except RuntimeError as exc:
