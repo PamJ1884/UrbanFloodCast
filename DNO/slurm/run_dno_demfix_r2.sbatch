@@ -1,6 +1,7 @@
-#!/bin/bash
-#SBATCH --job-name=dno_demfix_r2
+#!/usr/bin/env bash
+
 #SBATCH --account=comet_smhfs
+#SBATCH --job-name=dno300_demfix_r2
 #SBATCH --partition=gpu-s_free
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
@@ -12,56 +13,121 @@
 #SBATCH --error=/nobackup/proj/comet_smhfs/c4063745/logs/%x-%j.err
 # Resources as the original run (job 2610310 dno300_rain_corr: 4 CPUs, 32G, 1 GPU, 2:53:28 for 100 epochs); time limit doubled for 200 epochs (~5.8 h expected).
 
-# DNO Stockbridge 300 (seed 1884), R2 = R1 + 200 epochs, cosine LR ending at the last batch of epoch 199 (--lr_schedule_epochs 200), early stopping 200 so the full 200 epochs run; checkpoint still = best valid loss.
-# Test split never listed or loaded (--skip_test_eval); every .pt file opened is logged to
-# $RES/opened_pt_files_<jobid>.txt and the job fails if a test path appears there.
-#
-# PYTHON (required): the python command of the original DNO run, e.g.
-#   PYTHON="apptainer exec --nv $HOME/ResearchPam_HPC/containers/<dno>.sif python"
-# Launch from anywhere (the log directory must exist):
-#   PYTHON="..." sbatch $HOME/flood/01_repositories/UrbanFloodCast/DNO/slurm/run_dno_demfix_r2.sbatch
+# DNO Stockbridge Phase 2+3 (300 events, seed 1884): R2 = R1 + 200 epochs, early stopping 200 (full 200 epochs; checkpoint = best valid).
+# Copied from ResearchPam_HPC/jobs/dno_stockbridge_phase2plus3_corrected_100epochs.sbatch (same container,
+# repository, data, arguments); changes: --dem_norm global_active --mask_channel --loss_mask active
+# --skip_test_eval (the test split is never listed or loaded), epochs 200, early stopping 200, LR cosine over 200 epochs (lr 0 at the last batch of epoch 199),
+# new output folder, and an audit of every .pt file opened (the job fails if a test path appears).
+# The log directory must exist: mkdir -p /nobackup/proj/comet_smhfs/c4063745/logs
+#   sbatch $HOME/flood/01_repositories/UrbanFloodCast/DNO/slurm/run_dno_demfix_r2.sbatch
 
 set -euo pipefail
 
-: "${PYTHON:?set PYTHON to the python command of the original DNO environment (see the header)}"
-REPO_DIR="${REPO_DIR:-$HOME/flood/01_repositories/UrbanFloodCast}"
-DATA_PATH="${DATA_PATH:-/mnt/nfs/home/c4063745/flood/02_data/CityCAT_Winchester/pt/stockbridge_phase2plus3_300_v01}"
-RES="${RES:-/mnt/nfs/home/c4063745/flood/03_outputs/UrbanFloodCast/comet/stockbridge_300_demfix_r2_v01}"
+module load apptainer/1.4.1
+
+IMAGE="$HOME/ResearchPam_HPC/containers/urbanfloodcast_pytorch_2.1.2_cu121_v2.sif"
+REPO="$HOME/flood/01_repositories/UrbanFloodCast"
+DATA_ROOT="$HOME/flood/02_data/CityCAT_Winchester/pt/stockbridge_phase2plus3_300_v01"
+
+OUTPUT_ROOT="$HOME/flood/03_outputs/UrbanFloodCast/comet"
+OUTPUT="$OUTPUT_ROOT/stockbridge_300_demfix_r2_v01"
 SUFFIX=stockbridge_300_demfix_r2
 
-cd "$REPO_DIR"
-read -ra PY <<< "$PYTHON"
-if [[ "${PY[0]}" == apptainer ]]; then
-    module load apptainer/1.4.1
+mkdir -p "$OUTPUT_ROOT"
+
+export MPLCONFIGDIR="/tmp/matplotlib-${USER}-${SLURM_JOB_ID}"
+mkdir -p "$MPLCONFIGDIR"
+
+if [[ ! -f "$IMAGE" ]]; then
+    echo "Container not found: $IMAGE" >&2
+    exit 1
 fi
 
-branch=$(git rev-parse --abbrev-ref HEAD)
-if [[ "$branch" != dno-demfix ]]; then echo "ERROR: branch $branch, expected dno-demfix" >&2; exit 1; fi
+if [[ ! -d "$DATA_ROOT/train" ]]; then
+    echo "Dataset not found: $DATA_ROOT" >&2
+    exit 1
+fi
+
+if [[ -e "$OUTPUT" ]]; then
+    echo "Output directory already exists: $OUTPUT" >&2
+    echo "Refusing to overwrite existing results." >&2
+    exit 2
+fi
+
+cd "$REPO"
+
+BRANCH=$(git rev-parse --abbrev-ref HEAD)
+if [[ "$BRANCH" != dno-demfix ]]; then
+    echo "Branch is $BRANCH, expected dno-demfix" >&2
+    exit 1
+fi
 if [[ -n "$(git status --porcelain --untracked-files=no)" ]]; then
-    echo "ERROR: tracked files modified in $REPO_DIR" >&2; git status --short --untracked-files=no >&2; exit 1
+    echo "Tracked files modified in $REPO:" >&2
+    git status --short --untracked-files=no >&2
+    exit 1
 fi
-mkdir -p "$RES"
-OPEN_LOG="$RES/opened_pt_files_${SLURM_JOB_ID:-local}.txt"
 
-echo "===== DNO demfix r2 ====="
-echo "Date: $(date) | Host: $(hostname) | Job: ${SLURM_JOB_ID:-none} | GPU: $(nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null || echo ?)"
-echo "Git branch: $branch | commit: $(git rev-parse HEAD)"
-echo "Python: $PYTHON"
-echo "Data: $DATA_PATH"
-echo "Results: $RES"
+mkdir -p "$OUTPUT"
+OPEN_LOG="$OUTPUT/opened_pt_files_${SLURM_JOB_ID}.txt"
 
-$PYTHON DNO/DNO_main.py \
-    --results_path "$RES" --suffix "$SUFFIX" --txt_suffix "$SUFFIX" \
-    --verbose 1 --T 24 --ntrain 210 --nvalid 45 --seed 1884 \
-    --model_type DNO --depth 4 --modes 12 --width 20 \
-    --epochs 200 --early_stopping 200 --batch_size 1 --learning_rate 0.001 --lmbda 0.0001 \
-    --strategy oneshot --rain_input_scale 3.6e6 --data_path "$DATA_PATH" \
-    --dem_norm global_active --mask_channel --loss_mask active --skip_test_eval --lr_schedule_epochs 200 \
-    --expected_active 32249 --open_log "$OPEN_LOG"
-# --modes/--width/--depth are not used by the DNO (hard-coded modes 20/14/20 x 8, width 10); passed
-# only so the stored args match the original run.
+echo "========================================"
+echo "DNO Stockbridge Phase 2+3 training, demfix r2"
+echo "Job ID: $SLURM_JOB_ID"
+echo "Host: $(hostname)"
+echo "Start: $(date --iso-8601=seconds)"
+echo "Git: $BRANCH $(git rev-parse HEAD)"
+echo "Split used: 210 train / 45 valid (test not loaded)"
+echo "Epochs: 200 | early stopping: 200 | LR: cosine over 200 epochs (lr 0 at the last batch of epoch 199)"
+echo "Seed: 1884"
+echo "Output: $OUTPUT"
+echo "========================================"
 
-n_test=$(grep -c '/test/' "$OPEN_LOG" || true)
-echo "PT files opened: $(sort -u "$OPEN_LOG" | wc -l) unique | test paths: $n_test"
-if [[ "$n_test" != 0 ]]; then echo "ERROR: test files were opened" >&2; exit 1; fi
-echo "Done: $(date)"
+nvidia-smi --query-gpu=name,memory.total,memory.free \
+    --format=csv,noheader
+
+START_SECONDS=$SECONDS
+
+apptainer exec --nv "$IMAGE" \
+    python DNO/DNO_main.py \
+    --data_path "$DATA_ROOT" \
+    --results_path "$OUTPUT" \
+    --suffix "$SUFFIX" \
+    --txt_suffix "$SUFFIX" \
+    --model_type DNO \
+    --strategy oneshot \
+    --T 24 \
+    --ntrain 210 \
+    --nvalid 45 \
+    --ntest 45 \
+    --epochs 200 \
+    --batch_size 1 \
+    --learning_rate 0.001 \
+    --lmbda 0.0001 \
+    --early_stopping 200 \
+    --rain_input_scale 3.6e6 \
+    --seed 1884 \
+    --verbose 1 \
+    --dem_norm global_active \
+    --mask_channel \
+    --loss_mask active \
+    --skip_test_eval \
+    --expected_active 32249 \
+    --open_log "$OPEN_LOG" \
+    --lr_schedule_epochs 200
+
+ELAPSED_SECONDS=$((SECONDS - START_SECONDS))
+
+N_TEST=$(grep -c '/test/' "$OPEN_LOG" || true)
+echo "PT files opened: $(sort -u "$OPEN_LOG" | wc -l) unique, test paths: $N_TEST"
+if [[ "$N_TEST" != 0 ]]; then
+    echo "Test files were opened" >&2
+    exit 3
+fi
+
+echo
+echo "========================================"
+echo "Training completed successfully"
+echo "End: $(date --iso-8601=seconds)"
+echo "Total script runtime: ${ELAPSED_SECONDS} seconds"
+echo "Output: $OUTPUT"
+echo "========================================"
