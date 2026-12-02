@@ -7,10 +7,10 @@
 #SBATCH --gres=gpu:1
 #SBATCH --cpus-per-task=4
 #SBATCH --mem=32G
-#SBATCH --time=14:00:00
+#SBATCH --time=10:00:00
 #SBATCH --output=/nobackup/proj/comet_smhfs/c4063745/logs/%x-%j.out
 #SBATCH --error=/nobackup/proj/comet_smhfs/c4063745/logs/%x-%j.err
-# TO CONFIRM against the original DNO job: --cpus-per-task, --mem, --time (~5.8 h of training expected (2 x the original 10,380 s)).
+# Resources as the original run (job 2610310 dno300_rain_corr: 4 CPUs, 32G, 1 GPU, 2:53:28 for 100 epochs); time limit doubled for 200 epochs (~5.8 h expected).
 
 # DNO Stockbridge 300 (seed 1884), R2 = R1 + 200 epochs, cosine LR ending at the last batch of epoch 199 (--lr_schedule_epochs 200), early stopping 200 so the full 200 epochs run; checkpoint still = best valid loss.
 # Test split never listed or loaded (--skip_test_eval); every .pt file opened is logged to
