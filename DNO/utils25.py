@@ -115,13 +115,59 @@ def num_input_channels(mask_channel):
     return 5 + int(bool(mask_channel))
 
 
-def masked_relative_loss(lploss, pred, target, mask, n_out):
+DEFAULT_CHANNEL_WEIGHTS = (1.0, 1.0, 1.0)  # H, Vx, Vy: plain mean of the three relative losses (original)
+CHANNEL_NAMES = ("H", "Vx", "Vy")
+
+
+def parse_channel_weights(text, n_out=3):
+    """'1,0.25,0.25' -> (1.0, 0.25, 0.25); non-negative, finite, positive sum, one weight per channel."""
+    w = tuple(float(v) for v in str(text).split(","))
+    if len(w) != n_out or not all(np.isfinite(v) and v >= 0 for v in w) or sum(w) <= 0:
+        raise ValueError(f"channel_weights {text!r}: need {n_out} finite non-negative values with a positive sum")
+    return w
+
+
+def channel_weights_from_checkpoint(checkpoint):
+    """Channel weights stored in a checkpoint; absent (older checkpoints) = DEFAULT_CHANNEL_WEIGHTS."""
+    w = checkpoint.get("channel_weights") if isinstance(checkpoint, dict) else None
+    return DEFAULT_CHANNEL_WEIGHTS if w is None else tuple(float(v) for v in w)
+
+
+def uniform_channel_weights(weights):
+    return weights is None or all(float(v) == float(weights[0]) for v in weights)
+
+
+def relative_loss_per_channel(lploss, pred_flat, target_flat):
+    """(batch, channels) relative Lp error ||e_c|| / ||y_c|| of (batch, cells, channels) tensors, the same
+    expression as LpLoss.rel before its mean over channels."""
+    return torch.norm(pred_flat - target_flat, lploss.p, 1) / torch.norm(target_flat, lploss.p, 1)
+
+
+def weighted_relative_loss(lploss, pred_flat, target_flat, channel_weights=None):
+    """Relative Lp loss with per-channel weights: sum_c w_c L_c / sum_c w_c per sample, then summed (or
+    averaged, per lploss.size_average) over the batch. Uniform weights (default) call lploss itself, so the
+    value is exactly the original loss."""
+    if uniform_channel_weights(channel_weights):
+        return lploss(pred_flat, target_flat)
+    r = relative_loss_per_channel(lploss, pred_flat, target_flat)
+    w = torch.as_tensor(channel_weights, dtype=r.dtype, device=r.device)
+    per_sample = (r * w).sum(-1) / w.sum()
+    return per_sample.mean() if lploss.size_average else per_sample.sum()
+
+
+def masked_relative_loss(lploss, pred, target, mask, n_out, channel_weights=None, return_channels=False):
     """DNO_main's loss: prediction and target multiplied by the validity mask, then the relative Lp
     per channel. With loss_mask=active the mask is zero on inactive cells, so numerator and
-    denominator only see active cells and the prediction is exactly 0 there.
-    Returns (loss, masked prediction)."""
+    denominator only see active cells and the prediction is exactly 0 there. The channels are
+    combined with weighted_relative_loss (default weights: plain mean, the original loss).
+    Returns (loss, masked prediction), plus the (channels,) per-channel relative losses summed over the
+    batch (detached) if return_channels."""
     pred = pred * mask
-    loss = lploss(pred.reshape(len(pred), -1, n_out), (target * mask).reshape(len(target), -1, n_out))
+    p = pred.reshape(len(pred), -1, n_out)
+    t = (target * mask).reshape(len(target), -1, n_out)
+    loss = weighted_relative_loss(lploss, p, t, channel_weights)
+    if return_channels:
+        return loss, pred, relative_loss_per_channel(lploss, p, t).detach().sum(0)
     return loss, pred
 
 

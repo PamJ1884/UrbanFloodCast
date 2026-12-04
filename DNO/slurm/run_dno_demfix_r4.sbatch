@@ -1,0 +1,136 @@
+#!/usr/bin/env bash
+
+#SBATCH --account=comet_smhfs
+#SBATCH --job-name=dno300_demfix_r4
+#SBATCH --partition=gpu-s_free
+#SBATCH --nodes=1
+#SBATCH --ntasks=1
+#SBATCH --gres=gpu:1
+#SBATCH --cpus-per-task=4
+#SBATCH --mem=32G
+#SBATCH --time=10:00:00
+#SBATCH --output=/nobackup/proj/comet_smhfs/c4063745/logs/%x-%j.out
+#SBATCH --error=/nobackup/proj/comet_smhfs/c4063745/logs/%x-%j.err
+# Resources as R2 (job 3028482: 4 CPUs, 32G, 1 GPU, 6.8 h for 200 epochs, 100.8 s/epoch); 10 h limit for ~6.8 h expected.
+
+# DNO Stockbridge Phase 2+3 (300 events, seed 1884): R4 = R2 with an H-weighted loss, channel weights H:Vx:Vy = 1 : 0.25 : 0.25; 200 epochs, early stopping 200 (checkpoint = best weighted valid loss).
+# Copied from ResearchPam_HPC/jobs/dno_stockbridge_phase2plus3_corrected_100epochs.sbatch (same container,
+# repository, data, arguments); changes: --dem_norm global_active --mask_channel --loss_mask active
+# --skip_test_eval (the test split is never listed or loaded), epochs 200, early stopping 200, LR cosine over 200 epochs (lr 0 at the last batch of epoch 199),
+# --channel_weights 1,0.25,0.25 (loss = (w_H L_H + w_Vx L_Vx + w_Vy L_Vy) / sum w, in training and in the validation loss that selects the checkpoint),
+# new output folder, and an audit of every .pt file opened (the job fails if a test path appears).
+# The log directory must exist: mkdir -p /nobackup/proj/comet_smhfs/c4063745/logs
+#   sbatch $HOME/flood/01_repositories/UrbanFloodCast/DNO/slurm/run_dno_demfix_r4.sbatch
+
+set -euo pipefail
+
+module load apptainer/1.4.1
+
+IMAGE="$HOME/ResearchPam_HPC/containers/urbanfloodcast_pytorch_2.1.2_cu121_v2.sif"
+REPO="$HOME/flood/01_repositories/UrbanFloodCast"
+DATA_ROOT="$HOME/flood/02_data/CityCAT_Winchester/pt/stockbridge_phase2plus3_300_v01"
+
+OUTPUT_ROOT="$HOME/flood/03_outputs/UrbanFloodCast/comet"
+OUTPUT="$OUTPUT_ROOT/stockbridge_300_demfix_r4_v01"
+SUFFIX=stockbridge_300_demfix_r4
+
+mkdir -p "$OUTPUT_ROOT"
+
+export MPLCONFIGDIR="/tmp/matplotlib-${USER}-${SLURM_JOB_ID}"
+mkdir -p "$MPLCONFIGDIR"
+
+if [[ ! -f "$IMAGE" ]]; then
+    echo "Container not found: $IMAGE" >&2
+    exit 1
+fi
+
+if [[ ! -d "$DATA_ROOT/train" ]]; then
+    echo "Dataset not found: $DATA_ROOT" >&2
+    exit 1
+fi
+
+if [[ -e "$OUTPUT" ]]; then
+    echo "Output directory already exists: $OUTPUT" >&2
+    echo "Refusing to overwrite existing results." >&2
+    exit 2
+fi
+
+cd "$REPO"
+
+BRANCH=$(git rev-parse --abbrev-ref HEAD)
+if [[ "$BRANCH" != dno-demfix ]]; then
+    echo "Branch is $BRANCH, expected dno-demfix" >&2
+    exit 1
+fi
+if [[ -n "$(git status --porcelain --untracked-files=no)" ]]; then
+    echo "Tracked files modified in $REPO:" >&2
+    git status --short --untracked-files=no >&2
+    exit 1
+fi
+
+mkdir -p "$OUTPUT"
+OPEN_LOG="$OUTPUT/opened_pt_files_${SLURM_JOB_ID}.txt"
+
+echo "========================================"
+echo "DNO Stockbridge Phase 2+3 training, demfix r4"
+echo "Job ID: $SLURM_JOB_ID"
+echo "Host: $(hostname)"
+echo "Start: $(date --iso-8601=seconds)"
+echo "Git: $BRANCH $(git rev-parse HEAD)"
+echo "Split used: 210 train / 45 valid (test not loaded)"
+echo "Epochs: 200 | early stopping: 200 | LR: cosine over 200 epochs (lr 0 at the last batch of epoch 199)"
+echo "Channel weights (H, Vx, Vy): 1,0.25,0.25"
+echo "Seed: 1884"
+echo "Output: $OUTPUT"
+echo "========================================"
+
+nvidia-smi --query-gpu=name,memory.total,memory.free \
+    --format=csv,noheader
+
+START_SECONDS=$SECONDS
+
+apptainer exec --nv "$IMAGE" \
+    python DNO/DNO_main.py \
+    --data_path "$DATA_ROOT" \
+    --results_path "$OUTPUT" \
+    --suffix "$SUFFIX" \
+    --txt_suffix "$SUFFIX" \
+    --model_type DNO \
+    --strategy oneshot \
+    --T 24 \
+    --ntrain 210 \
+    --nvalid 45 \
+    --ntest 45 \
+    --epochs 200 \
+    --batch_size 1 \
+    --learning_rate 0.001 \
+    --lmbda 0.0001 \
+    --early_stopping 200 \
+    --rain_input_scale 3.6e6 \
+    --seed 1884 \
+    --verbose 1 \
+    --dem_norm global_active \
+    --mask_channel \
+    --loss_mask active \
+    --skip_test_eval \
+    --expected_active 32249 \
+    --open_log "$OPEN_LOG" \
+    --lr_schedule_epochs 200 \
+    --channel_weights 1,0.25,0.25
+
+ELAPSED_SECONDS=$((SECONDS - START_SECONDS))
+
+N_TEST=$(grep -c '/test/' "$OPEN_LOG" || true)
+echo "PT files opened: $(sort -u "$OPEN_LOG" | wc -l) unique, test paths: $N_TEST"
+if [[ "$N_TEST" != 0 ]]; then
+    echo "Test files were opened" >&2
+    exit 3
+fi
+
+echo
+echo "========================================"
+echo "Training completed successfully"
+echo "End: $(date --iso-8601=seconds)"
+echo "Total script runtime: ${ELAPSED_SECONDS} seconds"
+echo "Output: $OUTPUT"
+echo "========================================"

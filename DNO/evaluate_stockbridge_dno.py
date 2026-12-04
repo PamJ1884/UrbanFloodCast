@@ -21,12 +21,14 @@ try:
     from torch.utils.data import DataLoader
 
     from DNO.models.DNO import DNO
-    from DNO.utils25 import (LpLoss, corr, critical_success_index, domain_config_from_checkpoint, flood_data,
-                             nse, num_input_channels)
+    from DNO.utils25 import (LpLoss, channel_weights_from_checkpoint, corr, critical_success_index,
+                             domain_config_from_checkpoint, flood_data, nse, num_input_channels,
+                             relative_loss_per_channel, weighted_relative_loss)
 except ImportError as exc:
     torch = None
     DataLoader = DNO = LpLoss = corr = critical_success_index = flood_data = nse = None
     domain_config_from_checkpoint = num_input_channels = None
+    channel_weights_from_checkpoint = relative_loss_per_channel = weighted_relative_loss = None
     ML_IMPORT_ERROR: ImportError | None = exc
 else:
     ML_IMPORT_ERROR = None
@@ -154,8 +156,11 @@ def synchronize(device: torch.device) -> None:
 
 
 def evaluate_events(
-    model: DNO, dataset: flood_data, device: torch.device, dem_shape: tuple[int, int]
+    model: DNO, dataset: flood_data, device: torch.device, dem_shape: tuple[int, int],
+    channel_weights: tuple[float, ...] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, dict[str, np.ndarray]]]:
+    """channel_weights: the checkpoint's H, Vx, Vy loss weights (channel_weights_from_checkpoint); None or
+    uniform = the original mean of the three relative losses."""
     loader = DataLoader(dataset, batch_size=1, shuffle=False)
     loss_fn = LpLoss(size_average=False)
     records: list[dict[str, Any]] = []
@@ -196,7 +201,8 @@ def evaluate_events(
             record: dict[str, Any] = {
                 "event_id": event_id,
                 "pt_filename": event_path.name,
-                "relative_lp_loss": finite_float(loss_fn(pred_flat, target_flat)),
+                "relative_lp_loss": finite_float(weighted_relative_loss(loss_fn, pred_flat, target_flat,
+                                                                        channel_weights)),
                 "nse": finite_float(nse(pred_flat, target_flat)),
                 "correlation": finite_float(corr(pred_flat, target_flat)),
                 "csi_0.01m": finite_float(critical_success_index(
@@ -237,6 +243,8 @@ def evaluate_events(
                 "predicted_depth": prediction[0, ..., 0].cpu().numpy(),
                 "validity_mask": depth_valid.cpu().numpy(),
                 "active_mask": active_mask.cpu().numpy(),
+                "relative_lp_loss_by_channel": relative_loss_per_channel(
+                    loss_fn, pred_flat, target_flat)[0].double().cpu().numpy(),
             }
     return records, arrays
 
@@ -631,7 +639,8 @@ def main() -> None:
         raise RuntimeError(f"Checkpoint state_dict is incompatible with the required DNO configuration: {exc}") from exc
     model.eval()
 
-    records, event_arrays = evaluate_events(model, dataset, device, dem_info["array"].shape)
+    records, event_arrays = evaluate_events(model, dataset, device, dem_info["array"].shape,
+                                            channel_weights_from_checkpoint(checkpoint))
     write_metrics(args.output_dir / "dno_test_event_metrics.csv", records)
     selected = write_summary(
         args.output_dir / "dno_representative_event_summary.txt", checkpoint["epoch"], records

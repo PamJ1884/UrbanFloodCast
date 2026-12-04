@@ -37,6 +37,7 @@ from models.DNO import DNO # DNO-3
 from utils25 import flood_data, LpLoss, nse, corr, critical_success_index
 from utils25 import (DEM_NORMS, LOSS_MASKS, dem_global_constants, masked_relative_loss,
                      num_input_channels)
+from utils25 import CHANNEL_NAMES, DEFAULT_CHANNEL_WEIGHTS, parse_channel_weights
 
 import scipy
 import numpy as np
@@ -237,8 +238,15 @@ parser.add_argument("--open_log", type=str, default=None,
                     help="write the path of every .pt file opened by this process to this file")
 parser.add_argument("--expected_active", type=int, default=None,
                     help="assert this number of active cells when computing the global DEM constants")
+parser.add_argument("--channel_weights", type=str, default="1,1,1",
+                    help="weights w_H,w_Vx,w_Vy of the per-channel relative Lp losses, combined as "
+                         "sum_c w_c L_c / sum_c w_c in training and in the validation loss that selects the "
+                         "checkpoint; default 1,1,1 = the original mean of the three")
 
 args = parser.parse_args()
+channel_weights = parse_channel_weights(args.channel_weights, 3)
+if args.strategy == "recurrent" and tuple(channel_weights) != DEFAULT_CHANNEL_WEIGHTS:
+    raise NotImplementedError("--channel_weights is implemented for the non-recurrent strategies only")
 
 if args.open_log:
     import sys as _sys
@@ -499,6 +507,11 @@ if args.verbose:
 step_ct = 0
 train_times = []
 eval_times = []
+_txt_suffix = f"_{args.txt_suffix}" if args.txt_suffix else ""
+path_valid_channels = os.path.join(root, f"valid_loss_per_channel{_txt_suffix}.csv")
+with open(path_valid_channels, "w") as _fc:
+    _fc.write("epoch,train_loss,valid_loss," + ",".join(f"valid_loss_{c}" for c in CHANNEL_NAMES) + "\n")
+best_valid_by_channel = None
 for ep in range(epochs):
     model.train()
     t1 = default_timer()
@@ -525,7 +538,8 @@ for ep in range(epochs):
             im = model(xx)
             if args.strategy == "oneshot":
                 im = im.squeeze(-1)
-            loss, im = masked_relative_loss(lploss, im, yy, mask, num_channels_y)
+            loss, im = masked_relative_loss(lploss, im, yy, mask, num_channels_y,
+                                            channel_weights=channel_weights)
 
         train_l2 += loss.item()
         optimizer.zero_grad()
@@ -542,7 +556,7 @@ for ep in range(epochs):
 
     # validation
     valid_l2 = valid_vort_l2 = valid_pres_l2 = 0
-    valid_loss_by_channel = None
+    valid_l2_by_channel = torch.zeros(num_channels_y, dtype=torch.float64)
     with torch.no_grad():
         model.eval()
         model(xx)
@@ -554,8 +568,10 @@ for ep in range(epochs):
             yy = yy * mask
 
             pred = get_eval_pred(model=model, x=xx, strategy=args.strategy, T=T, times=eval_times).view(len(xx), Sy, Sx, T, num_channels_y)
-            valid_loss, pred = masked_relative_loss(lploss, pred, yy, mask, num_channels_y)
+            valid_loss, pred, valid_ch = masked_relative_loss(lploss, pred, yy, mask, num_channels_y,
+                                             channel_weights=channel_weights, return_channels=True)
             valid_l2 += valid_loss.item()
+            valid_l2_by_channel += valid_ch.double().cpu()
 
     t2 = default_timer()
     if args.verbose:
@@ -563,10 +579,17 @@ for ep in range(epochs):
 
     writer.add_scalar("Train/Loss", train_l2 / ntrain, ep)
     writer.add_scalar("Valid/Loss", valid_l2 / nvalid, ep)
+    valid_by_channel = (valid_l2_by_channel / nvalid).tolist()
+    for _name, _v in zip(CHANNEL_NAMES, valid_by_channel):
+        writer.add_scalar(f"Valid/Loss_{_name}", _v, ep)
+    with open(path_valid_channels, "a") as _fc:
+        _fc.write(f"{ep},{train_l2 / ntrain!r},{valid_l2 / nvalid!r},"
+                  + ",".join(repr(v) for v in valid_by_channel) + "\n")
 
     if valid_l2 < best_valid:
         best_epoch = ep
         best_valid = valid_l2
+        best_valid_by_channel = dict(zip(CHANNEL_NAMES, valid_by_channel))
         # torch.save(model.state_dict(), path_model)
         state_dict = model.state_dict()
         torch.save({'epoch': best_epoch, 'state_dict': state_dict,
@@ -578,6 +601,8 @@ for ep in range(epochs):
                     'lr_schedule_epochs': (args.lr_schedule_epochs if args.lr_schedule_epochs is not None
                                            else epochs) if not args.step else None,
                     'best_valid_loss': best_valid / nvalid,
+                    'channel_weights': list(channel_weights),
+                    'best_valid_loss_by_channel': best_valid_by_channel,
                     'args': vars(args)}, path_model)
     if args.early_stopping:
         if ep - best_epoch > args.early_stopping:
@@ -666,6 +691,9 @@ summary = f"Args: {str(args)}" \
           f"\nSuper Time Interpolation Test: {test_int_time_l2}" \
           f"\nSuper T: {T_super}" \
           f"\nBest Valid: {best_valid / nvalid}" \
+          f"\nChannel weights (H, Vx, Vy): {list(channel_weights)}" \
+          f"\nValid by channel, last epoch (H, Vx, Vy): {valid_by_channel}" \
+          f"\nBest Valid by channel (H, Vx, Vy): {best_valid_by_channel}" \
           f"\nEpochs trained: {ep}"
 txt = "results"
 if args.txt_suffix:

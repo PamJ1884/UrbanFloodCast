@@ -65,8 +65,8 @@ import torch  # noqa: E402
 from DNO.evaluate_stockbridge_dno import (  # noqa: E402
     T_IN, T_OUT, evaluate_events, resolve_rain_input_scale, select_device)
 from DNO.models.DNO import DNO  # noqa: E402
-from DNO.utils25 import (critical_success_index, domain_config_from_checkpoint, flood_data,  # noqa: E402
-                         num_input_channels)
+from DNO.utils25 import (CHANNEL_NAMES, channel_weights_from_checkpoint, critical_success_index,  # noqa: E402
+                         domain_config_from_checkpoint, flood_data, num_input_channels)
 
 SHAPE = (T_OUT, 305, 326)
 REPRODUCED = ["depth_rmse_m", "depth_mae_m", "csi_0.01m", "csi_0.10m", "csi_0.50m", "max_predicted_depth_m"]
@@ -165,7 +165,8 @@ def main(argv=None):
           f"device {device} | "
           f"{len(loaded)} valid events", flush=True)
 
-    records, arrays = evaluate_events(model, dataset, device, (SHAPE[1], SHAPE[2]))
+    channel_weights = channel_weights_from_checkpoint(checkpoint)  # (1, 1, 1) for checkpoints without the key
+    records, arrays = evaluate_events(model, dataset, device, (SHAPE[1], SHAPE[2]), channel_weights)
     rec_by_id = {r["event_id"]: r for r in records}
 
     report = {"events": {}, "loaded_events": loaded}
@@ -202,6 +203,7 @@ def main(argv=None):
             worst_npy[k] = max(worst_npy[k], diffs_npy[k])
         report["events"][eid] = {
             "relative_lp_loss": rec_by_id[eid]["relative_lp_loss"],
+            "relative_lp_loss_by_channel": dict(zip(CHANNEL_NAMES, map(float, arr["relative_lp_loss_by_channel"]))),
             "evaluator": {k: rec_by_id[eid][k] for k in REPRODUCED},
             "from_raw_prediction": raw_m, "from_exported_file": npy_m,
             "inactive_cells_predicted": {"max_abs_m": float(np.abs(inactive_values).max()),
@@ -232,11 +234,19 @@ def main(argv=None):
         "mean_relative_lp_loss_exporter_all": mean_lp,
         "mean_relative_lp_loss_exporter_run_nvalid": mean_lp_run, "run_nvalid_events": loaded[:n_cmp],
         "checkpoint_best_valid_loss": ckpt_best,
+        "channel_weights": list(channel_weights),
+        "mean_relative_lp_loss_by_channel_run_nvalid": {
+            c: float(np.mean([arrays[e]["relative_lp_loss_by_channel"][k] for e in loaded[:n_cmp]]))
+            for k, c in enumerate(CHANNEL_NAMES)},
+        "checkpoint_best_valid_loss_by_channel": checkpoint.get("best_valid_loss_by_channel"),
         "abs_diff": None if ckpt_best is None else abs(mean_lp_run - float(ckpt_best)),
         "note": "DNO_main's valid loss is the mean over its first nvalid naturally sorted valid events; same "
-                "masked definition (prediction and target * validity mask, LpLoss over H, Vx, Vy)"}
+                "masked definition (prediction and target * validity mask, relative Lp per H, Vx, Vy, combined "
+                "as sum_c w_c L_c / sum_c w_c with the checkpoint's channel_weights; default 1,1,1 = mean)"}
     print(f"Valid relative Lp: mean over all {len(loaded)} events {mean_lp:.6f} | over the run's {n_cmp} valid "
-          f"events {mean_lp_run:.6f} | checkpoint best_valid_loss {ckpt_best}", flush=True)
+          f"events {mean_lp_run:.6f} | checkpoint best_valid_loss {ckpt_best} | channel weights "
+          f"{list(channel_weights)} | by channel {report['valid_loss']['mean_relative_lp_loss_by_channel_run_nvalid']}",
+          flush=True)
     ok = all(v["ok"] in (True, None) for v in report["checks"].values())
     meta = {
         "model": args.model_name, "run_id": args.run_id, "split": "valid", "event_ids": loaded,
@@ -253,6 +263,7 @@ def main(argv=None):
             "rain_input_scale": rain_input_scale,
             "dem_norm": domain["dem_norm"], "mask_channel": domain["mask_channel"],
             "loss_mask": domain["loss_mask"], "dem_constants": domain["dem_constants"],
+            "channel_weights": list(channel_weights),
             "model": f"DNO(num_channels={n_in}, width=10, initial_step=1, pad=False, factor=1)",
             "output": "channel 0 (H) of the DNO output at T1..T24 (target pde[..., 1:25, :3]); "
                       "prediction * validity mask as in DNO_main.py (mask = ~isnan(target), all True here; "
