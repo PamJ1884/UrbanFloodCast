@@ -26,12 +26,17 @@ LOCAL_BRANCHES = ("none", "conv3x3")
 
 class LocalConvBranch(nn.Module):
     """x <- x + conv2(GELU(conv1(x))); conv1, conv2: Conv3d(c, c) with kernel (3, 3, 1) over (y, x, t), zero
-    padding (1, 1, 0), i.e. 3x3 neighbours in space and none in time; input/output shape (batch, c, y, x, t)."""
+    padding (1, 1, 0), i.e. 3x3 neighbours in space and none in time; input/output shape (batch, c, y, x, t).
+    zero_init: conv2 weight and bias set to 0 after the default initialisation, so the block is the identity at
+    initialisation (the model then starts as exactly the DNO without the branch)."""
 
-    def __init__(self, channels):
+    def __init__(self, channels, zero_init=False):
         super().__init__()
         self.conv1 = nn.Conv3d(channels, channels, kernel_size=(3, 3, 1), padding=(1, 1, 0))
         self.conv2 = nn.Conv3d(channels, channels, kernel_size=(3, 3, 1), padding=(1, 1, 0))
+        if zero_init:
+            nn.init.zeros_(self.conv2.weight)
+            nn.init.zeros_(self.conv2.bias)
 
     def forward(self, x):
         return x + self.conv2(F.gelu(self.conv1(x)))
@@ -60,10 +65,13 @@ class DNO(nn.Module):
     factor = scaling factor of the co-domain dimesions
     """
 
-    def __init__(self, num_channels, width, initial_step, pad=2, factor=1, pad_both=False, local_branch="none"):
+    def __init__(self, num_channels, width, initial_step, pad=2, factor=1, pad_both=False, local_branch="none",
+                 local_zero_init=False):
         super(DNO, self).__init__()
         if local_branch not in LOCAL_BRANCHES:
             raise ValueError(f"local_branch {local_branch!r} not in {LOCAL_BRANCHES}")
+        if local_zero_init and local_branch == "none":
+            raise ValueError("local_zero_init needs a local branch")
         self.local_branch = local_branch
 
         self.in_width = initial_step * num_channels + 3  # input channel
@@ -116,9 +124,10 @@ class DNO(nn.Module):
         # DNO-local (local_branch='conv3x3'): residual block of two 3x3 convolutions over (y, x), kernel 1 in
         # time, zero 'same' padding, on the full-resolution 2*width features just before fc1. Created after
         # every original layer, so the original layers' initialisation and state_dict keys are unchanged;
+        # local_zero_init: conv2 = 0 at initialisation, so the model starts as exactly the DNO without the branch;
         # local_branch='none' (default) builds nothing and is the original DNO.
         if local_branch == "conv3x3":
-            self.local = LocalConvBranch(2 * self.width)
+            self.local = LocalConvBranch(2 * self.width, zero_init=local_zero_init)
 
     def forward(self, x):
         x = x.view(x.shape[0], x.shape[1], x.shape[2], x.shape[3], -1)

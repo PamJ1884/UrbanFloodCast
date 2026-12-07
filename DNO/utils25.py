@@ -134,17 +134,19 @@ def channel_weights_from_checkpoint(checkpoint):
 
 
 # DNO architecture options (absent in older checkpoints = the original DNO: width 10, no local branch).
-DNO_ARCH_DEFAULTS = {"dno_width": 10, "local_branch": "none"}
+DNO_ARCH_DEFAULTS = {"dno_width": 10, "local_branch": "none", "local_zero_init": False}
 
 
 def dno_arch_from_checkpoint(checkpoint):
-    """{'dno_width', 'local_branch'} stored in a checkpoint; missing keys mean the original DNO."""
+    """{'dno_width', 'local_branch', 'local_zero_init'} stored in a checkpoint; missing keys = the original DNO.
+    local_zero_init only affects the initialisation, not a loaded model."""
     arch = dict(DNO_ARCH_DEFAULTS)
     if isinstance(checkpoint, dict):
         for k in arch:
             if checkpoint.get(k) is not None:
                 arch[k] = checkpoint[k]
     arch["dno_width"] = int(arch["dno_width"])
+    arch["local_zero_init"] = bool(arch["local_zero_init"])
     return arch
 
 

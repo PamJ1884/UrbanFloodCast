@@ -1,4 +1,4 @@
-"""Phase A tests of --dno_width and --local_branch (R5/R6 brief). Valid events only; outputs in /tmp only.
+"""Phase A tests of --dno_width, --local_branch and --local_zero_init (R5/R6 brief). Valid events only; outputs in /tmp only.
 
     ~/miniforge3/envs/dno/bin/python DNO/diagnostics/test_arch_flags.py
 
@@ -12,8 +12,10 @@
       writes files bit-identical to predictions/DNO/seed1884_demfix_r4_hweighted_200epochs/valid/
       (export to /tmp/dno_r5r6_test/predictions, same device as the stored export: cuda).
 2. Shapes and counts: forward pass on a real valid event (R4 inputs: global_active DEM, mask channel) at
-   width 14 and with local_branch conv3x3 gives (1, 305, 326, 24, 3), exactly 0 on inactive cells after the
-   active mask; parameter counts of R4, R5 (width 14), R6 (conv3x3) in both conventions.
+   width 20 (R5) and with local_branch conv3x3 + local_zero_init (R6) gives (1, 305, 326, 24, 3), exactly 0 on
+   inactive cells after the active mask; parameter counts of R4, R5, R6 in both conventions.
+   Zero init: R6 at initialisation gives exactly R4's output with the same seed (torch.equal), and its
+   conv2 receives a non-zero gradient (conv1's is 0 at step 0, as expected while conv2 = 0).
 3. Local branch: the 3x3 (y, x) / 1 (t) kernel; two layers reach exactly the 5x5 spatial neighbourhood of a
    cell and the same time step; finite, non-zero gradients into local.*.
 Exit code 1 if any check fails.
@@ -122,12 +124,17 @@ def main():
     x, y, msk = ds[0]
     x, msk = x[None].to(device), msk[None].to(device)
     counts = {}
-    for name, w, lb in (("R4", 10, "none"), ("R5", 14, "none"), ("R6", 10, "conv3x3")):
+    outs = {}
+    for name, w, lb, zi in (("R4", 10, "none", False), ("R5", 20, "none", False), ("R6", 10, "conv3x3", True)):
         torch.manual_seed(1884)
-        m = DNO(num_channels=6, width=w, initial_step=1, pad=False, factor=1, local_branch=lb).to(device).eval()
-        counts[name] = {"dno_width": w, "local_branch": lb, "variant": dno_variant_name(lb), **parameter_counts(m)}
+        m = DNO(num_channels=6, width=w, initial_step=1, pad=False, factor=1, local_branch=lb,
+                local_zero_init=zi).to(device).eval()
+        counts[name] = {"dno_width": w, "local_branch": lb, "local_zero_init": zi, "variant": dno_variant_name(lb),
+                        **parameter_counts(m)}
         with torch.no_grad():
             out = m(x)
+        if name != "R5":
+            outs[name] = out.cpu()
         pred = out.view(1, *y.shape) * msk
         inactive = ~msk[0, :, :, 0, 0].bool()
         check(f"{name} ({counts[name]['variant']}, width {w}, {lb}): output (1, 305, 326, 24, 3), "
@@ -143,7 +150,16 @@ def main():
     check("R6 adds exactly two Conv3d(20, 20, (3, 3, 1)) = 7,240 parameters",
           counts["R6"]["tensor_elements"] - counts["R4"]["tensor_elements"] == 7240
           and counts["R6"]["real_parameters"] - counts["R4"]["real_parameters"] == 7240, **counts["R6"])
-    check("R5 counts (width 14)", counts["R5"]["tensor_elements"] > counts["R4"]["tensor_elements"], **counts["R5"])
+    check("R5 (width 20) = 17,880,403 tensor elements, 35,749,203 real parameters",
+          counts["R5"]["tensor_elements"] == 17880403 and counts["R5"]["real_parameters"] == 35749203, **counts["R5"])
+    check("R6 with local_zero_init: output at initialisation == R4 output, same seed (torch.equal)",
+          torch.equal(outs["R4"], outs["R6"]), max_abs_diff=float((outs["R4"] - outs["R6"]).abs().max()))
+    try:
+        DNO(num_channels=6, width=10, initial_step=1, pad=False, factor=1, local_zero_init=True)
+        raised = False
+    except ValueError:
+        raised = True
+    check("local_zero_init without a local branch is refused", raised)
 
     # ---- 3. local branch receptive field and gradients
     torch.manual_seed(0)
@@ -166,6 +182,16 @@ def main():
     (out.view(1, *y.shape) * msk).square().mean().backward()
     g = {k: float(p.grad.abs().max()) for k, p in m.named_parameters() if k.startswith("local.")}
     check("conv3x3: finite, non-zero gradients into local.*", all(0 < v < float("inf") for v in g.values()), **g)
+    del m, out
+    m = DNO(num_channels=6, width=10, initial_step=1, pad=False, factor=1, local_branch="conv3x3",
+            local_zero_init=True).to(device)
+    z0 = {k: float(p.abs().max()) for k, p in m.named_parameters() if k.startswith("local.conv2")}
+    out = m(x)
+    (out.view(1, *y.shape) * msk).square().mean().backward()
+    g = {k: float(p.grad.abs().max()) for k, p in m.named_parameters() if k.startswith("local.")}
+    check("zero init: conv2 = 0; conv2 gets a finite non-zero gradient (conv1's is 0 at step 0)",
+          all(v == 0.0 for v in z0.values()) and g["local.conv2.weight"] > 0 and g["local.conv2.bias"] > 0
+          and g["local.conv1.weight"] == 0.0 and all(v < float("inf") for v in g.values()), **g)
     del m, out
     if device.type == "cuda":
         torch.cuda.empty_cache()

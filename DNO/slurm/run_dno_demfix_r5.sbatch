@@ -13,12 +13,12 @@
 #SBATCH --error=/nobackup/proj/comet_smhfs/c4063745/logs/%x-%j.err
 # Resources as R4 (job 3074323: 4 CPUs, 32G, 1 GPU); time limit TO CONFIRM from the probe (R4: ~6.8 h for 200 epochs).
 
-# DNO Stockbridge Phase 2+3 (300 events, seed 1884): R5 = R4 with DNO width 14 (capacity; 17,517,417 real parameters with complex weights counted twice, 8,761,705 tensor elements; parity with U-RNN in real parameters); architecture otherwise unchanged (published DNO).
+# DNO Stockbridge Phase 2+3 (300 events, seed 1884): R5 = R4 with DNO width 20, a pure capacity test (17,880,403 tensor elements, 35,749,203 real parameters with complex weights counted twice; R4: 4,470,493 / 8,937,693); architecture otherwise unchanged (published DNO).
 # Every R4 flag kept: H-weighted loss 1 : 0.25 : 0.25; 200 epochs, early stopping 200 (checkpoint = best weighted valid loss).
 # Copied from ResearchPam_HPC/jobs/dno_stockbridge_phase2plus3_corrected_100epochs.sbatch (same container,
 # repository, data, arguments); changes: --dem_norm global_active --mask_channel --loss_mask active
 # --skip_test_eval (the test split is never listed or loaded), epochs 200, early stopping 200, LR cosine over 200 epochs (lr 0 at the last batch of epoch 199),
-# --dno_width 14 (the only change from R4; stored in the checkpoint),
+# --dno_width 20 (the only change from R4; stored in the checkpoint),
 # --channel_weights 1,0.25,0.25 (loss = (w_H L_H + w_Vx L_Vx + w_Vy L_Vy) / sum w, in training and in the validation loss that selects the checkpoint),
 # new output folder, and an audit of every .pt file opened (the job fails if a test path appears).
 # The log directory must exist: mkdir -p /nobackup/proj/comet_smhfs/c4063745/logs
@@ -82,7 +82,7 @@ echo "Git: $BRANCH $(git rev-parse HEAD)"
 echo "Split used: 210 train / 45 valid (test not loaded)"
 echo "Epochs: 200 | early stopping: 200 | LR: cosine over 200 epochs (lr 0 at the last batch of epoch 199)"
 echo "Channel weights (H, Vx, Vy): 1,0.25,0.25"
-echo "DNO width: 14 (R4: 10) | local branch: none"
+echo "DNO width: 20 (R4: 10) | local branch: none"
 echo "Seed: 1884"
 echo "Output: $OUTPUT"
 echo "========================================"
@@ -120,7 +120,7 @@ apptainer exec --nv "$IMAGE" \
     --open_log "$OPEN_LOG" \
     --lr_schedule_epochs 200 \
     --channel_weights 1,0.25,0.25 \
-    --dno_width 14
+    --dno_width 20
 
 ELAPSED_SECONDS=$((SECONDS - START_SECONDS))
 

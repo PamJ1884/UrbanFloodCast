@@ -249,6 +249,9 @@ parser.add_argument("--dno_width", type=int, default=DNO_ARCH_DEFAULTS["dno_widt
 parser.add_argument("--local_branch", choices=("none", "conv3x3"), default=DNO_ARCH_DEFAULTS["local_branch"],
                     help="conv3x3: residual block of two 3x3 (y, x) convolutions on the full-resolution "
                          "features before fc1 (modified architecture, 'DNO-local'); none = the original DNO")
+parser.add_argument("--local_zero_init", action="store_true",
+                    help="with --local_branch conv3x3: initialise the second 3x3 convolution to 0, so the "
+                         "model starts as exactly the DNO without the branch; default off")
 
 args = parser.parse_args()
 channel_weights = parse_channel_weights(args.channel_weights, 3)
@@ -391,7 +394,7 @@ elif args.model_type in ["FNO3d", "FNO3d_aug"]:
                   width=width, time=time1, time_pad=args.time_pad).to(device)
 elif args.model_type == "DNO":
     model = DNO(num_channels=num_channels, width=args.dno_width, initial_step=initial_step, pad=args.time_pad, factor=1,
-                local_branch=args.local_branch).to(device)
+                local_branch=args.local_branch, local_zero_init=args.local_zero_init).to(device)
 elif args.model_type == "UNet3d":
     if UNet3d is None:
         raise ImportError("UNet3d is unavailable") from UNET_IMPORT_ERROR
@@ -466,7 +469,8 @@ writer.add_scalar("Parameters/Complex", complex_ct)
 writer.add_scalar("Parameters/Real", real_ct)
 model_variant = dno_variant_name(args.local_branch) if args.model_type == "DNO" else args.model_type
 param_counts = parameter_counts(model)
-print(f"{model_variant} (dno_width {args.dno_width}, local_branch {args.local_branch}): "
+print(f"{model_variant} (dno_width {args.dno_width}, local_branch {args.local_branch}, "
+      f"local_zero_init {args.local_zero_init}): "
       f"{param_counts['tensor_elements']:,} tensor elements (complex counted once), "
       f"{param_counts['real_parameters']:,} real parameters (complex counted twice)", flush=True)
 
@@ -618,6 +622,7 @@ for ep in range(epochs):
                     'best_valid_loss_by_channel': best_valid_by_channel,
                     # architecture (absent in older checkpoints = width 10, no local branch)
                     'dno_width': args.dno_width, 'local_branch': args.local_branch,
+                    'local_zero_init': bool(args.local_zero_init),
                     'model_variant': model_variant, 'parameter_counts': param_counts,
                     'args': vars(args)}, path_model)
     if args.early_stopping:
@@ -710,7 +715,8 @@ summary = f"Args: {str(args)}" \
           f"\nChannel weights (H, Vx, Vy): {list(channel_weights)}" \
           f"\nValid by channel, last epoch (H, Vx, Vy): {valid_by_channel}" \
           f"\nBest Valid by channel (H, Vx, Vy): {best_valid_by_channel}" \
-          f"\nModel variant: {model_variant} (dno_width {args.dno_width}, local_branch {args.local_branch})" \
+          f"\nModel variant: {model_variant} (dno_width {args.dno_width}, local_branch {args.local_branch}, " \
+          f"local_zero_init {args.local_zero_init})" \
           f"\nParameters: {param_counts['tensor_elements']} tensor elements, " \
           f"{param_counts['real_parameters']} real parameters (complex counted twice)" \
           f"\nEpochs trained: {ep}"

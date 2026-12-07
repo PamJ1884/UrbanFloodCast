@@ -277,6 +277,7 @@ def main(argv=None):
             "channel_weights": list(channel_weights),
             "model": model_str,
             "model_variant": variant, "dno_width": arch["dno_width"], "local_branch": arch["local_branch"],
+            "local_zero_init": arch["local_zero_init"],
             "parameter_counts": {
                 "tensor_elements": counts["tensor_elements"],
                 "real_parameters_complex_counted_twice": counts["real_parameters"]},
