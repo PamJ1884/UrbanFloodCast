@@ -12,7 +12,9 @@
 #SBATCH --output=/nobackup/proj/comet_smhfs/c4063745/logs/%x-%j.out
 #SBATCH --error=/nobackup/proj/comet_smhfs/c4063745/logs/%x-%j.err
 
-# Probe for R5/R6 (nothing written under 03_outputs; test events never loaded):
+# Probe for R5/R6 (nothing written under 03_outputs; test events never loaded). Disposable pilot output goes to
+# $HOME/flood/03_experiments/dno_r5r6_probe/<jobid>/ (/nobackup is not bound in the containers); Slurm logs
+# stay in /nobackup (written by Slurm, outside the containers).
 # 1. Parameter counts of the reference models, each built and run with its own code
 #    (DNO/diagnostics/count_reference_params.py): U-RNN (Stockbridge-URNN + U-RNN code) and RainMSGNN
 #    (mSWE-GNN_Stockbridge, PyG container). One forward/backward on one valid event with the model's own
@@ -35,7 +37,7 @@ PYG_IMAGE="$HOME/ResearchPam_HPC/containers/stockbridge_swegnn_pyg_torch212_cu12
 REPOS="$HOME/flood/01_repositories"
 REPO="$REPOS/UrbanFloodCast"
 DATA_ROOT="$HOME/flood/02_data/CityCAT_Winchester/pt/stockbridge_phase2plus3_300_v01"
-PROBE_ROOT="/nobackup/proj/comet_smhfs/c4063745/dno_r5r6_probe/${SLURM_JOB_ID}"
+PROBE_ROOT="$HOME/flood/03_experiments/dno_r5r6_probe/${SLURM_JOB_ID}"
 LOG="/nobackup/proj/comet_smhfs/c4063745/logs/${SLURM_JOB_NAME}-${SLURM_JOB_ID}.out"
 
 export MPLCONFIGDIR="/tmp/matplotlib-${USER}-${SLURM_JOB_ID}"
@@ -74,9 +76,15 @@ FAILED=()
 # ---- 1. reference parameter counts
 echo
 echo "---- U-RNN parameter count ----"
-if ! apptainer exec --nv "$UFC_IMAGE" python DNO/diagnostics/count_reference_params.py --model urnn \
-        --out "$PROBE_ROOT/params_urnn.json"; then
-    echo "U-RNN in $UFC_IMAGE failed; retrying in $PYG_IMAGE"
+# Retry in the PyG container only if the UFC container failed for another reason than the output path (exit 5).
+RC=0
+apptainer exec --nv "$UFC_IMAGE" python DNO/diagnostics/count_reference_params.py --model urnn \
+    --out "$PROBE_ROOT/params_urnn.json" || RC=$?
+if [[ $RC == 5 ]]; then
+    echo "U-RNN: output path not writable ($PROBE_ROOT); not retrying"
+    FAILED+=("params_urnn")
+elif [[ $RC != 0 ]]; then
+    echo "U-RNN in $UFC_IMAGE failed (exit $RC); retrying in $PYG_IMAGE"
     apptainer exec --nv "$PYG_IMAGE" python DNO/diagnostics/count_reference_params.py --model urnn \
         --out "$PROBE_ROOT/params_urnn.json" || FAILED+=("params_urnn")
 fi

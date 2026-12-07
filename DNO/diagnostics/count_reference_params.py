@@ -16,7 +16,9 @@ k-step rollout from T0 with k = the last stage of the run's rollout schedule), i
     were never called in the forward pass (forward hooks).
 
 Valid events only: the event is the first valid event of the PT manifest (naturally sorted) that the model's
-dataset lists in its valid split; asserted not to be a test event. Nothing is written except --out.
+dataset lists in its valid split (RainMSGNN: manifest ID R123_stockbridge_T000_T024 -> dataset ID R123);
+asserted not to be a test event. Nothing is written except --out (checked writable before the model run;
+exit code 5 if it is not, so the caller does not retry in another container).
 Paths default to the Comet/workstation layout under $HOME/flood.
 """
 
@@ -26,6 +28,7 @@ import argparse
 import csv
 import json
 import sys
+import tempfile
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -33,6 +36,7 @@ from types import SimpleNamespace
 import torch
 
 HOME = Path.home()
+OUT_PATH_ERROR = 5  # exit code when --out cannot be written; the probe does not retry in another container
 REPOS = HOME / "flood/01_repositories"
 MANIFEST = HOME / ("flood/02_data/CityCAT_Winchester/pt/stockbridge_phase2plus3_300_v01/"
                    "stockbridge_phase2plus3_300_manifest.csv")
@@ -48,6 +52,16 @@ def manifest_splits():
     rows = list(csv.DictReader(MANIFEST.open()))
     return ({r["event_id"] for r in rows if r["split"] == "valid"},
             {r["event_id"] for r in rows if r["split"] == "test"})
+
+
+MANIFEST_SUFFIX = "_stockbridge_T000_T024"
+
+
+def manifest_to_dataset_id(event_id):
+    """PT-manifest ID (R123_stockbridge_T000_T024) -> RainMSGNN dataset ID (R123)."""
+    if not event_id.endswith(MANIFEST_SUFFIX):
+        raise ValueError(f"manifest event ID without {MANIFEST_SUFFIX!r}: {event_id!r}")
+    return event_id[: -len(MANIFEST_SUFFIX)]
 
 
 def local_path(p, fallback):
@@ -116,10 +130,13 @@ def run_rainmsgnn(ckpt_path, device, random_init=False, data_root=None, steps_ov
         model.load_state_dict(ckpt["model_state_dict"])
 
     valid_ids, test_ids = manifest_splits()
+    valid_short = {manifest_to_dataset_id(e): e for e in valid_ids}
+    test_short = {manifest_to_dataset_id(e) for e in test_ids}
     ds_valid, ds_test = set(sbd.split_event_ids(root, "valid")), set(sbd.split_event_ids(root, "test"))
-    eid = next(e for e in sorted(valid_ids, key=sbd._natural_event_key) if e.split("_")[0] in ds_valid)
-    short = eid.split("_")[0]
-    assert eid not in test_ids and short not in ds_test and short in ds_valid, f"refusing event {eid}"
+    short = next(e for e in sorted(valid_short, key=sbd._natural_event_key) if e in ds_valid)
+    eid = valid_short[short]
+    assert eid not in test_ids and short not in test_short and short not in ds_test and short in ds_valid, \
+        f"refusing event {eid}"
     ev = sbd.load_event(root, "valid", short)
     ne = sbd.node_event_to(builder_cpu.event_to_nodes(ev), device)
     k = len(steps_override) if steps_override else parse_rollout_schedule(cargs["rollout_schedule"],
@@ -152,6 +169,14 @@ def main():
     p.add_argument("--random-init", action="store_true",
                    help="dry run of the code path without the checkpoint (counts are then not the run's)")
     args = p.parse_args()
+    if args.out:  # check the output path before the (slow) model run; exit code OUT_PATH_ERROR = no retry
+        try:
+            args.out.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile(dir=args.out.parent, prefix=".write_test_"):
+                pass
+        except OSError as e:
+            print(f"Output path not writable: {args.out} ({e})", file=sys.stderr, flush=True)
+            sys.exit(OUT_PATH_ERROR)
     ckpt_path = (args.checkpoint or DEFAULTS[args.model]["checkpoint"]).expanduser()
     device = torch.device(args.device or ("cuda:0" if torch.cuda.is_available() else "cpu"))
     t0 = time.perf_counter()
@@ -229,8 +254,11 @@ def main():
     for d in no_grad_modules:
         print(f"  no gradient: {d['module']} ({d['type']}, {d['own_parameters']:,} own parameters)")
     if args.out:
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(json.dumps(rep, indent=1, default=str))
+        try:
+            args.out.write_text(json.dumps(rep, indent=1, default=str))
+        except OSError as e:
+            print(f"Output path not writable: {args.out} ({e})", file=sys.stderr, flush=True)
+            sys.exit(OUT_PATH_ERROR)
 
 
 if __name__ == "__main__":
