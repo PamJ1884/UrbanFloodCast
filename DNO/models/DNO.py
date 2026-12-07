@@ -21,6 +21,22 @@ np.random.seed(0)
 
 #########
 
+LOCAL_BRANCHES = ("none", "conv3x3")
+
+
+class LocalConvBranch(nn.Module):
+    """x <- x + conv2(GELU(conv1(x))); conv1, conv2: Conv3d(c, c) with kernel (3, 3, 1) over (y, x, t), zero
+    padding (1, 1, 0), i.e. 3x3 neighbours in space and none in time; input/output shape (batch, c, y, x, t)."""
+
+    def __init__(self, channels):
+        super().__init__()
+        self.conv1 = nn.Conv3d(channels, channels, kernel_size=(3, 3, 1), padding=(1, 1, 0))
+        self.conv2 = nn.Conv3d(channels, channels, kernel_size=(3, 3, 1), padding=(1, 1, 0))
+
+    def forward(self, x):
+        return x + self.conv2(F.gelu(self.conv1(x)))
+
+
 class DNO(nn.Module):
     """
     The overall network. It contains 4 layers of the Fourier layer.
@@ -44,8 +60,11 @@ class DNO(nn.Module):
     factor = scaling factor of the co-domain dimesions
     """
 
-    def __init__(self, num_channels, width, initial_step, pad=2, factor=1, pad_both=False):
+    def __init__(self, num_channels, width, initial_step, pad=2, factor=1, pad_both=False, local_branch="none"):
         super(DNO, self).__init__()
+        if local_branch not in LOCAL_BRANCHES:
+            raise ValueError(f"local_branch {local_branch!r} not in {LOCAL_BRANCHES}")
+        self.local_branch = local_branch
 
         self.in_width = initial_step * num_channels + 3  # input channel
         self.width = width
@@ -93,6 +112,13 @@ class DNO(nn.Module):
 
         self.fc1 = nn.Linear(2 * self.width, 4 * self.width)
         self.fc2 = nn.Linear(4 * self.width, 3)
+
+        # DNO-local (local_branch='conv3x3'): residual block of two 3x3 convolutions over (y, x), kernel 1 in
+        # time, zero 'same' padding, on the full-resolution 2*width features just before fc1. Created after
+        # every original layer, so the original layers' initialisation and state_dict keys are unchanged;
+        # local_branch='none' (default) builds nothing and is the original DNO.
+        if local_branch == "conv3x3":
+            self.local = LocalConvBranch(2 * self.width)
 
     def forward(self, x):
         x = x.view(x.shape[0], x.shape[1], x.shape[2], x.shape[3], -1)
@@ -150,6 +176,9 @@ class DNO(nn.Module):
                 x_c8 = x_c8[..., padding:-padding]
             else:
                 x_c8 = x_c8[..., :-padding]
+
+        if getattr(self, "local_branch", "none") == "conv3x3":  # getattr: modules pickled before the flag
+            x_c8 = self.local(x_c8)
 
         x_c8 = x_c8.permute(0, 2, 3, 4, 1)
         # print('x_c8', x_c8.shape)

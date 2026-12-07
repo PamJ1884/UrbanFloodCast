@@ -38,6 +38,7 @@ from utils25 import flood_data, LpLoss, nse, corr, critical_success_index
 from utils25 import (DEM_NORMS, LOSS_MASKS, dem_global_constants, masked_relative_loss,
                      num_input_channels)
 from utils25 import CHANNEL_NAMES, DEFAULT_CHANNEL_WEIGHTS, parse_channel_weights
+from utils25 import DNO_ARCH_DEFAULTS, dno_variant_name, parameter_counts
 
 import scipy
 import numpy as np
@@ -242,6 +243,12 @@ parser.add_argument("--channel_weights", type=str, default="1,1,1",
                     help="weights w_H,w_Vx,w_Vy of the per-channel relative Lp losses, combined as "
                          "sum_c w_c L_c / sum_c w_c in training and in the validation loss that selects the "
                          "checkpoint; default 1,1,1 = the original mean of the three")
+parser.add_argument("--dno_width", type=int, default=DNO_ARCH_DEFAULTS["dno_width"],
+                    help="DNO channel width; every layer size is a multiple of it; default 10 = the original "
+                         "(the older --width flag is used by FNO2d/FNO3d only)")
+parser.add_argument("--local_branch", choices=("none", "conv3x3"), default=DNO_ARCH_DEFAULTS["local_branch"],
+                    help="conv3x3: residual block of two 3x3 (y, x) convolutions on the full-resolution "
+                         "features before fc1 (modified architecture, 'DNO-local'); none = the original DNO")
 
 args = parser.parse_args()
 channel_weights = parse_channel_weights(args.channel_weights, 3)
@@ -383,7 +390,8 @@ elif args.model_type in ["FNO3d", "FNO3d_aug"]:
     model = FNO3d(num_channels=num_channels, initial_step=initial_step, modes1=modes, modes2=modes, modes3=modes3,
                   width=width, time=time1, time_pad=args.time_pad).to(device)
 elif args.model_type == "DNO":
-    model = DNO(num_channels=num_channels, width=10, initial_step=initial_step, pad=args.time_pad, factor=1).to(device)
+    model = DNO(num_channels=num_channels, width=args.dno_width, initial_step=initial_step, pad=args.time_pad, factor=1,
+                local_branch=args.local_branch).to(device)
 elif args.model_type == "UNet3d":
     if UNet3d is None:
         raise ImportError("UNet3d is unavailable") from UNET_IMPORT_ERROR
@@ -456,6 +464,11 @@ if args.verbose:
     print(f"{args.model_type}; # Params: complex count {complex_ct}, real count: {real_ct}")
 writer.add_scalar("Parameters/Complex", complex_ct)
 writer.add_scalar("Parameters/Real", real_ct)
+model_variant = dno_variant_name(args.local_branch) if args.model_type == "DNO" else args.model_type
+param_counts = parameter_counts(model)
+print(f"{model_variant} (dno_width {args.dno_width}, local_branch {args.local_branch}): "
+      f"{param_counts['tensor_elements']:,} tensor elements (complex counted once), "
+      f"{param_counts['real_parameters']:,} real parameters (complex counted twice)", flush=True)
 
 optimizer = torch.optim.Adam(model.parameters(), lr=learning_rate, weight_decay=args.lmbda)
 # optimizer = fine_tune_fc1(model=model, learning_rate=learning_rate)
@@ -603,6 +616,9 @@ for ep in range(epochs):
                     'best_valid_loss': best_valid / nvalid,
                     'channel_weights': list(channel_weights),
                     'best_valid_loss_by_channel': best_valid_by_channel,
+                    # architecture (absent in older checkpoints = width 10, no local branch)
+                    'dno_width': args.dno_width, 'local_branch': args.local_branch,
+                    'model_variant': model_variant, 'parameter_counts': param_counts,
                     'args': vars(args)}, path_model)
     if args.early_stopping:
         if ep - best_epoch > args.early_stopping:
@@ -694,6 +710,9 @@ summary = f"Args: {str(args)}" \
           f"\nChannel weights (H, Vx, Vy): {list(channel_weights)}" \
           f"\nValid by channel, last epoch (H, Vx, Vy): {valid_by_channel}" \
           f"\nBest Valid by channel (H, Vx, Vy): {best_valid_by_channel}" \
+          f"\nModel variant: {model_variant} (dno_width {args.dno_width}, local_branch {args.local_branch})" \
+          f"\nParameters: {param_counts['tensor_elements']} tensor elements, " \
+          f"{param_counts['real_parameters']} real parameters (complex counted twice)" \
           f"\nEpochs trained: {ep}"
 txt = "results"
 if args.txt_suffix:

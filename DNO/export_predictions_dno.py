@@ -8,8 +8,10 @@ Run from the repository root:
         --run-id seed1884_rainscale_100epochs [--device auto|cpu|cuda]
 
 Inference is DNO's own code, not a reimplementation: the model is built and
-loaded exactly as in evaluate_stockbridge_dno.py (DNO(num_channels=5,
-width=10, initial_step=1, pad=False, factor=1), strict state_dict), the
+loaded exactly as in evaluate_stockbridge_dno.py (DNO(num_channels=5 or 6,
+width=dno_width, initial_step=1, pad=False, factor=1, local_branch) with
+dno_width and local_branch from the checkpoint, default 10 and 'none';
+strict state_dict), the
 inputs come from utils25.flood_data (oneshot, T_in=1, T_out=24, rain scale
 from the checkpoint) and the forward pass is evaluate_stockbridge_dno.
 evaluate_events (as in DNO_main.py: prediction * validity mask).
@@ -66,7 +68,8 @@ from DNO.evaluate_stockbridge_dno import (  # noqa: E402
     T_IN, T_OUT, evaluate_events, resolve_rain_input_scale, select_device)
 from DNO.models.DNO import DNO  # noqa: E402
 from DNO.utils25 import (CHANNEL_NAMES, channel_weights_from_checkpoint, critical_success_index,  # noqa: E402
-                         domain_config_from_checkpoint, flood_data, num_input_channels)
+                         domain_config_from_checkpoint, dno_arch_from_checkpoint, dno_variant_name,
+                         flood_data, num_input_channels, parameter_counts)
 
 SHAPE = (T_OUT, 305, 326)
 REPRODUCED = ["depth_rmse_m", "depth_mae_m", "csi_0.01m", "csi_0.10m", "csi_0.50m", "max_predicted_depth_m"]
@@ -157,9 +160,17 @@ def main(argv=None):
     n_in = num_input_channels(domain["mask_channel"])
     if checkpoint.get("num_input_channels") is not None:
         assert int(checkpoint["num_input_channels"]) == n_in, (checkpoint["num_input_channels"], n_in)
-    model = DNO(num_channels=n_in, width=10, initial_step=1, pad=False, factor=1).to(device)
+    arch = dno_arch_from_checkpoint(checkpoint)  # width 10, no local branch for checkpoints without the keys
+    model = DNO(num_channels=n_in, width=arch["dno_width"], initial_step=1, pad=False, factor=1,
+                local_branch=arch["local_branch"]).to(device)
     model.load_state_dict(checkpoint["state_dict"], strict=True)
     model.eval()
+    variant = dno_variant_name(arch["local_branch"])
+    counts = parameter_counts(model)
+    model_str = (f"DNO(num_channels={n_in}, width={arch['dno_width']}, initial_step=1, pad=False, factor=1"
+                 + ("" if arch["local_branch"] == "none" else f", local_branch='{arch['local_branch']}'") + ")")
+    print(f"{variant}: {model_str} | {counts['tensor_elements']:,} tensor elements, "
+          f"{counts['real_parameters']:,} real parameters (complex counted twice)", flush=True)
     print(f"DNO epoch {checkpoint['epoch']} | rain_input_scale {rain_input_scale:g} | "
           f"dem_norm {domain['dem_norm']} | mask_channel {domain['mask_channel']} | loss_mask {domain['loss_mask']} | "
           f"device {device} | "
@@ -264,7 +275,11 @@ def main(argv=None):
             "dem_norm": domain["dem_norm"], "mask_channel": domain["mask_channel"],
             "loss_mask": domain["loss_mask"], "dem_constants": domain["dem_constants"],
             "channel_weights": list(channel_weights),
-            "model": f"DNO(num_channels={n_in}, width=10, initial_step=1, pad=False, factor=1)",
+            "model": model_str,
+            "model_variant": variant, "dno_width": arch["dno_width"], "local_branch": arch["local_branch"],
+            "parameter_counts": {
+                "tensor_elements": counts["tensor_elements"],
+                "real_parameters_complex_counted_twice": counts["real_parameters"]},
             "output": "channel 0 (H) of the DNO output at T1..T24 (target pde[..., 1:25, :3]); "
                       "prediction * validity mask as in DNO_main.py (mask = ~isnan(target), all True here; "
                       "with loss_mask=active also * active mask, so inactive cells are exactly 0)",

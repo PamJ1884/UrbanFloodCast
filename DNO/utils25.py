@@ -133,6 +133,33 @@ def channel_weights_from_checkpoint(checkpoint):
     return DEFAULT_CHANNEL_WEIGHTS if w is None else tuple(float(v) for v in w)
 
 
+# DNO architecture options (absent in older checkpoints = the original DNO: width 10, no local branch).
+DNO_ARCH_DEFAULTS = {"dno_width": 10, "local_branch": "none"}
+
+
+def dno_arch_from_checkpoint(checkpoint):
+    """{'dno_width', 'local_branch'} stored in a checkpoint; missing keys mean the original DNO."""
+    arch = dict(DNO_ARCH_DEFAULTS)
+    if isinstance(checkpoint, dict):
+        for k in arch:
+            if checkpoint.get(k) is not None:
+                arch[k] = checkpoint[k]
+    arch["dno_width"] = int(arch["dno_width"])
+    return arch
+
+
+def dno_variant_name(local_branch):
+    """'DNO' for the published architecture, 'DNO-local' with the full-resolution 3x3 local branch."""
+    return "DNO" if local_branch in (None, "none") else "DNO-local"
+
+
+def parameter_counts(model):
+    """Both conventions: tensor elements (a complex weight counts once) and real parameters (twice)."""
+    params = list(model.parameters())
+    return {"tensor_elements": int(sum(p.numel() for p in params)),
+            "real_parameters": int(sum(p.numel() * (2 if p.is_complex() else 1) for p in params))}
+
+
 def uniform_channel_weights(weights):
     return weights is None or all(float(v) == float(weights[0]) for v in weights)
 

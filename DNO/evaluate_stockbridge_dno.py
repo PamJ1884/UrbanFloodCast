@@ -22,12 +22,12 @@ try:
 
     from DNO.models.DNO import DNO
     from DNO.utils25 import (LpLoss, channel_weights_from_checkpoint, corr, critical_success_index,
-                             domain_config_from_checkpoint, flood_data, nse, num_input_channels,
-                             relative_loss_per_channel, weighted_relative_loss)
+                             dno_arch_from_checkpoint, domain_config_from_checkpoint, flood_data, nse,
+                             num_input_channels, relative_loss_per_channel, weighted_relative_loss)
 except ImportError as exc:
     torch = None
     DataLoader = DNO = LpLoss = corr = critical_success_index = flood_data = nse = None
-    domain_config_from_checkpoint = num_input_channels = None
+    domain_config_from_checkpoint = num_input_channels = dno_arch_from_checkpoint = None
     channel_weights_from_checkpoint = relative_loss_per_channel = weighted_relative_loss = None
     ML_IMPORT_ERROR: ImportError | None = exc
 else:
@@ -631,8 +631,10 @@ def main() -> None:
 
     if not isinstance(checkpoint["state_dict"], dict):
         raise TypeError("Checkpoint 'state_dict' must be a state dictionary")
+    arch = dno_arch_from_checkpoint(checkpoint)  # width 10, no local branch for checkpoints without the keys
     model = DNO(num_channels=num_input_channels(domain_config_from_checkpoint(checkpoint)["mask_channel"]),
-                width=10, initial_step=1, pad=False, factor=1).to(device)
+                width=arch["dno_width"], initial_step=1, pad=False, factor=1,
+                local_branch=arch["local_branch"]).to(device)
     try:
         model.load_state_dict(checkpoint["state_dict"], strict=True)
     except RuntimeError as exc:
