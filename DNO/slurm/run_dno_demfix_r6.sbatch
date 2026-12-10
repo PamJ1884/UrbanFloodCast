@@ -8,10 +8,10 @@
 #SBATCH --gres=gpu:1
 #SBATCH --cpus-per-task=4
 #SBATCH --mem=32G
-#SBATCH --time=TO_CONFIRM  # set from the probe (slurm/probe_dno_r5r6.sbatch); sbatch refuses this value until it is replaced
+#SBATCH --time=11:00:00
 #SBATCH --output=/nobackup/proj/comet_smhfs/c4063745/logs/%x-%j.out
 #SBATCH --error=/nobackup/proj/comet_smhfs/c4063745/logs/%x-%j.err
-# Resources as R4 (job 3074323: 4 CPUs, 32G, 1 GPU); time limit TO CONFIRM from the probe (R4: ~6.8 h for 200 epochs).
+# Resources as R4 (job 3074323: 4 CPUs, 32G, 1 GPU). Time limit from probe job 3198627 (same node as R4 reference): 1.03x R4 per training sample, peak reserved GPU memory 6.4 GiB (R4 5.5) -> ~7.1 h expected; R4's 200-epoch run took 6.9 h.
 
 # DNO Stockbridge Phase 2+3 (300 events, seed 1884): R6 = R4 with a local branch ("DNO-local", modified architecture, not the published DNO): residual block x + conv2(GELU(conv1(x))), two 3x3 (y, x) convolutions with kernel 1 in time on the full-resolution 2*width features before fc1 (+7,240 parameters), second convolution zero-initialised (--local_zero_init), so R6 starts as exactly R4's function at step 0; width 10.
 # Every R4 flag kept: H-weighted loss 1 : 0.25 : 0.25; 200 epochs, early stopping 200 (checkpoint = best weighted valid loss).
