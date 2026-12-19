@@ -25,6 +25,8 @@ UrbanFloodCast_Dataset
   - EulerIII
   - Rand
 ## Deep Neural Operator (DNO)
+
+Stockbridge robustness study (DNO-local, branch `robustness-infra`): see [DNO/ROBUSTNESS.md](DNO/ROBUSTNESS.md).
 ![DNO](https://github.com/HydroPML/UrbanFloodCast/blob/main/Figures/Figures11.png)
 A deep neural operator (DNO) is designed for fast, accurate, and resolution-invariant urban flood forecasting. The DNO features an enhanced Fourier layer with skip connections for improved memory efficiency, alongside a deep encoder-decoder framework and an urban-embedded residual loss to enhance modeling effectiveness. 
 ### Usage

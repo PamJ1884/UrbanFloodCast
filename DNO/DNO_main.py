@@ -252,15 +252,59 @@ parser.add_argument("--local_branch", choices=("none", "conv3x3"), default=DNO_A
 parser.add_argument("--local_zero_init", action="store_true",
                     help="with --local_branch conv3x3: initialise the second 3x3 convolution to 0, so the "
                          "model starts as exactly the DNO without the branch; default off")
+# Robustness study (defaults = original behaviour; every value is stored in the checkpoints)
+parser.add_argument("--select_metric", choices=("valid_loss", "rmse_a"), default="valid_loss",
+                    help="valid_loss (original): best checkpoint on the valid loss, early stopping when "
+                         "ep - best_epoch > --early_stopping. rmse_a: every epoch the mean valid RMSE_A of H "
+                         "(phd-workflows eval/metrics.py via eval/valid_scoring.py, as score_predictions.py on the "
+                         "exported predictions) selects the best checkpoint (lowest seen); patience "
+                         "(--early_stopping) resets only when RMSE_A < ref * (1 - --min_delta_rel)")
+parser.add_argument("--min_delta_rel", type=float, default=0.0,
+                    help="with --select_metric rmse_a: relative improvement that resets the patience counter")
+parser.add_argument("--run_dir", type=str, default=None,
+                    help="exact output folder (default: <results_path>/<timestamp>_<suffix>, the original). "
+                         "With it, checkpoint_last.pt is written every epoch and final.json at the end")
+parser.add_argument("--resume", action="store_true",
+                    help="with --run_dir: continue from <run_dir>/checkpoint_last.pt (model, optimizer, scheduler, "
+                         "RNG, early-stopping state); refused if any other argument differs. Without "
+                         "checkpoint_last.pt the run starts from scratch")
+parser.add_argument("--phd_eval_dir", type=str, default=None,
+                    help="phd-workflows eval folder (default: $PHD_EVAL or ~/flood/01_repositories/phd-workflows/eval)")
+parser.add_argument("--lr_schedule_end", choices=("continue", "hold", "stop"), default="continue",
+                    help="what happens when the cosine schedule (--lr_schedule_epochs) ends. continue (original): "
+                         "PyTorch's CosineAnnealingLR is periodic, so the lr rises again after T_max. hold: the lr is "
+                         "held at its final value (0) and, with --select_metric rmse_a, patience counts only after the "
+                         "schedule has ended. stop: lr held, patience never counts, and the run stops after the last "
+                         "epoch of the schedule (stop reason schedule_end); the best checkpoint is still the best "
+                         "epoch seen")
+parser.add_argument("--interrupt_after_epoch", type=int, default=0,
+                    help="tests only: leave after this many epochs (0-based ep + 1) as a time-out would")
 
 args = parser.parse_args()
 channel_weights = parse_channel_weights(args.channel_weights, 3)
 if args.strategy == "recurrent" and tuple(channel_weights) != DEFAULT_CHANNEL_WEIGHTS:
     raise NotImplementedError("--channel_weights is implemented for the non-recurrent strategies only")
 
+_t_script0 = time.time()
+if args.resume and not args.run_dir:
+    parser.error("--resume needs --run_dir")
+if args.min_delta_rel and args.select_metric != "rmse_a":
+    parser.error("--min_delta_rel needs --select_metric rmse_a")
+if args.lr_schedule_end != "continue" and args.step:
+    parser.error("--lr_schedule_end hold/stop applies to the cosine schedule (not --step)")
+if args.lr_schedule_end == "hold" and args.select_metric != "rmse_a":
+    parser.error("--lr_schedule_end hold needs --select_metric rmse_a (patience after the schedule)")
+if args.select_metric == "rmse_a" and args.strategy != "oneshot":
+    raise NotImplementedError("--select_metric rmse_a is implemented for strategy=oneshot only")
+_resume_path = Path(args.run_dir) / "checkpoint_last.pt" if args.run_dir else None
+_resuming = bool(args.resume and _resume_path.is_file())
+if args.run_dir and not _resuming and Path(args.run_dir).is_dir() and any(Path(args.run_dir).iterdir()):
+    raise SystemExit(f"--run_dir {args.run_dir} is not empty and has no checkpoint_last.pt to resume from "
+                     "(or --resume was not given); refusing to overwrite")
+
 if args.open_log:
     import sys as _sys
-    _open_log = open(args.open_log, "w", buffering=1)
+    _open_log = open(args.open_log, "a" if _resuming else "w", buffering=1)
 
     def _log_pt_opens(event, event_args):
         if event == "open" and event_args and str(event_args[0]).lower().endswith(".pt"):
@@ -372,9 +416,13 @@ scheduler_gamma = args.gamma # for step scheduler
 
 initial_step = 1 if args.strategy == "markov" else T_in
 
-root = args.results_path + f"/{'_'.join(str(datetime.datetime.now()).split())}"
-if args.suffix:
-    root += "_" + args.suffix
+if args.run_dir:
+    root = str(Path(args.run_dir))
+    os.makedirs(root, exist_ok=True)
+else:
+    root = args.results_path + f"/{'_'.join(str(datetime.datetime.now()).split())}"
+    if args.suffix:
+        root += "_" + args.suffix
 path_model = os.path.join(root, 'model.pt')
 writer = SummaryWriter(root)
 
@@ -492,6 +540,44 @@ lploss = LpLoss(size_average=False)
 
 best_valid = float("inf")
 
+# ---- robustness study: valid RMSE_A, patience rule, resume ------------------------------------------
+import json
+import robustness_utils as RU
+
+valid_ids = RU.valid_event_ids(valid_data)
+scorer = rule = None
+if args.select_metric == "rmse_a":
+    VS = RU.import_valid_scoring(args.phd_eval_dir or RU.DEFAULT_PHD_EVAL)
+    _mask_ref = VS.mask_from_pt(valid_data.data[0])  # threshold_sensitivity.active_mask of the first valid event
+    scorer = VS.ValidScorer(_mask_ref)
+    rule = VS.PatienceRule(args.early_stopping, args.min_delta_rel)
+    print(f"  select_metric rmse_a: {int(_mask_ref.sum())} active cells (threshold_sensitivity.active_mask of "
+          f"{Path(valid_data.data[0]).name}); patience {args.early_stopping}, min_delta_rel {args.min_delta_rel}, "
+          f"cap {epochs} epochs", flush=True)
+start_ep = 0
+stop_reason = None
+_resumed_state = None
+_segments = []  # one entry per process (start, resume): wall seconds, GPU peak, commit
+_valid_hist = {}  # ep -> valid summary (rmse_a mode), kept in checkpoint_last
+if _resuming:
+    _resumed_state = torch.load(_resume_path, map_location=device)
+    _diff = RU.args_differences(_resumed_state["args"], vars(args))
+    if _diff:
+        raise SystemExit(f"--resume refused: arguments differ from {_resume_path}: {_diff}")
+    model.load_state_dict(_resumed_state["state_dict"])
+    optimizer.load_state_dict(_resumed_state["optimizer_state_dict"])
+    scheduler.load_state_dict(_resumed_state["scheduler_state_dict"])
+    start_ep = _resumed_state["epoch"] + 1
+    best_valid = _resumed_state["best_valid"]
+    best_epoch = _resumed_state["best_epoch"]
+    _segments = list(_resumed_state["segments"])
+    _valid_hist = dict(_resumed_state["valid_history"])
+    stop_reason = _resumed_state.get("stop_reason")
+    if rule is not None:
+        rule.load_state_dict(_resumed_state["patience_rule"])
+    print(f"  resumed from {_resume_path}: epoch {_resumed_state['epoch']} done, best epoch {best_epoch}, "
+          f"stop_reason {stop_reason}", flush=True)
+
 x_train, y_train, _ = next(iter(train_loader))
 x = x_train.to(device)
 y = y_train.to(device)
@@ -526,10 +612,41 @@ train_times = []
 eval_times = []
 _txt_suffix = f"_{args.txt_suffix}" if args.txt_suffix else ""
 path_valid_channels = os.path.join(root, f"valid_loss_per_channel{_txt_suffix}.csv")
-with open(path_valid_channels, "w") as _fc:
-    _fc.write("epoch,train_loss,valid_loss," + ",".join(f"valid_loss_{c}" for c in CHANNEL_NAMES) + "\n")
 best_valid_by_channel = None
-for ep in range(epochs):
+if _resuming:
+    # keep the rows of the epochs in checkpoint_last.pt (a row written after it is dropped)
+    with open(path_valid_channels) as _fc:
+        _lines = _fc.read().splitlines()
+    _kept = [_lines[0]] + [l for l in _lines[1:] if int(l.split(",")[0]) < start_ep]
+    with open(path_valid_channels, "w") as _fc:
+        _fc.write("\n".join(_kept) + "\n")
+    step_ct = _resumed_state["step_ct"]
+    train_times = list(_resumed_state["train_times"])
+    best_valid_by_channel = _resumed_state["best_valid_by_channel"]
+    train_l2, valid_l2 = _resumed_state["train_l2"], _resumed_state["valid_l2"]
+    valid_by_channel = _resumed_state["valid_by_channel"]
+    ep = _resumed_state["epoch"]
+    RU.set_rng_state(_resumed_state["rng_state"])  # last: everything above may have used the RNG
+else:
+    with open(path_valid_channels, "w") as _fc:
+        _fc.write("epoch,train_loss,valid_loss," + ",".join(f"valid_loss_{c}" for c in CHANNEL_NAMES) + "\n")
+if args.select_metric == "rmse_a":
+    path_valid_scores = os.path.join(root, f"valid_scores{_txt_suffix}.csv")
+    _score_cols = ["epoch", "train_loss", "valid_loss", "valid_rmse_a", "valid_rmse_a_pooled", "valid_csi_0.05",
+                   "valid_csi_0.3", "valid_pod_0.05", "valid_far_0.05", "lr", "best_epoch", "best_rmse_a",
+                   "epochs_since_improvement", "epoch_seconds", "gpu_peak_mb"]
+    if _resuming:
+        with open(path_valid_scores) as _fc:
+            _lines = _fc.read().splitlines()
+        with open(path_valid_scores, "w") as _fc:
+            _fc.write("\n".join([_lines[0]] + [l for l in _lines[1:] if int(l.split(",")[0]) < start_ep]) + "\n")
+    else:
+        with open(path_valid_scores, "w") as _fc:
+            _fc.write(",".join(_score_cols) + "\n")
+if device.type == "cuda":
+    torch.cuda.reset_peak_memory_stats(device)
+for ep in range(start_ep, epochs if stop_reason is None else start_ep):
+    _lr_epoch_start = scheduler.get_last_lr()[0]
     model.train()
     t1 = default_timer()
 
@@ -562,8 +679,8 @@ for ep in range(epochs):
         optimizer.zero_grad()
         loss.backward()
         optimizer.step()
-        if not args.step:
-            scheduler.step()
+        if not args.step and (args.lr_schedule_end == "continue" or scheduler.last_epoch < num_training_steps):
+            scheduler.step()  # hold / stop: no step past T_max, the lr keeps its final value
         writer.add_scalar("Train/LR", scheduler.get_last_lr()[0], step_ct)
         step_ct += 1
     if args.step:
@@ -574,6 +691,9 @@ for ep in range(epochs):
     # validation
     valid_l2 = valid_vort_l2 = valid_pres_l2 = 0
     valid_l2_by_channel = torch.zeros(num_channels_y, dtype=torch.float64)
+    _n_scored = 0
+    if scorer is not None:
+        scorer.reset()
     with torch.no_grad():
         model.eval()
         model(xx)
@@ -589,6 +709,17 @@ for ep in range(epochs):
                                              channel_weights=channel_weights, return_channels=True)
             valid_l2 += valid_loss.item()
             valid_l2_by_channel += valid_ch.double().cpu()
+            if scorer is not None:
+                # H in m as export_predictions_dno.py writes it: prediction * validity mask (0 on inactive
+                # cells with --loss_mask active), (T, y, x) float32; obs = PT H at T1..T24
+                _h = pred[..., 0].permute(0, 3, 1, 2).float().cpu().numpy()
+                _o = yy[..., 0].permute(0, 3, 1, 2).float().cpu().numpy()
+                for _b in range(_h.shape[0]):
+                    _eid = valid_ids[_n_scored]
+                    if _n_scored == 0 and not np.array_equal(mask[_b, :, :, 0, 0].cpu().numpy(), scorer.mask):
+                        raise RuntimeError("the loader's validity mask differs from threshold_sensitivity.active_mask")
+                    scorer.add(_eid, _h[_b], _o[_b])
+                    _n_scored += 1
 
     t2 = default_timer()
     if args.verbose:
@@ -603,7 +734,20 @@ for ep in range(epochs):
         _fc.write(f"{ep},{train_l2 / ntrain!r},{valid_l2 / nvalid!r},"
                   + ",".join(repr(v) for v in valid_by_channel) + "\n")
 
-    if valid_l2 < best_valid:
+    _vs = None
+    if rule is not None:
+        _vs = scorer.summary()
+        if len(_vs["per_event_rmse_A"]) != nvalid:
+            raise RuntimeError(f"scored {len(_vs['per_event_rmse_A'])} valid events, expected {nvalid}")
+        # finite schedule (hold / stop): patience counts only once the lr schedule has ended
+        _count = args.lr_schedule_end == "continue" or (args.lr_schedule_end == "hold" and ep + 1 > lr_schedule_epochs)
+        _improved = rule.update(_vs["rmse_A"], ep + 1, count=_count)  # rule epochs are 1-based
+        _valid_hist[ep] = {k: v for k, v in _vs.items() if k != "per_event_rmse_A"}
+        print(f"  valid RMSE_A {_vs['rmse_A']:.6f} (CSI0.05 {_vs['csi_0.05']:.4f}) | best epoch {rule.best_epoch - 1} "
+              f"{rule.best:.6f} | since improvement {rule.since}/{args.early_stopping}", flush=True)
+    else:
+        _improved = valid_l2 < best_valid
+    if _improved:
         best_epoch = ep
         best_valid = valid_l2
         best_valid_by_channel = dict(zip(CHANNEL_NAMES, valid_by_channel))
@@ -624,10 +768,48 @@ for ep in range(epochs):
                     'dno_width': args.dno_width, 'local_branch': args.local_branch,
                     'local_zero_init': bool(args.local_zero_init),
                     'model_variant': model_variant, 'parameter_counts': param_counts,
-                    'args': vars(args)}, path_model)
-    if args.early_stopping:
+                    'args': vars(args),
+                    # robustness study (absent in older checkpoints = valid_loss selection)
+                    'select_metric': args.select_metric,
+                    'valid_rmse_a': None if _vs is None else _vs['rmse_A'],
+                    'valid_scores': None if _vs is None else _valid_hist[ep]}, path_model)
+    if args.lr_schedule_end == "stop" and ep + 1 == lr_schedule_epochs:
+        stop_reason = "schedule_end"
+    if rule is not None:
+        with open(path_valid_scores, "a") as _fc:
+            _row = [ep, train_l2 / ntrain, valid_l2 / nvalid, _vs["rmse_A"], _vs["rmse_A_pooled"], _vs["csi_0.05"],
+                    _vs["csi_0.3"], _vs["pod_0.05"], _vs["far_0.05"], _lr_epoch_start, rule.best_epoch - 1,
+                    rule.best, rule.since, default_timer() - t1,
+                    torch.cuda.max_memory_allocated(device) / 2**20 if device.type == "cuda" else ""]
+            _fc.write(",".join(repr(v) if isinstance(v, float) else str(v) for v in _row) + "\n")
+        if stop_reason is None and rule.should_stop():
+            stop_reason = "patience"
+        elif stop_reason is None and ep == epochs - 1:
+            stop_reason = "cap"
+    elif args.early_stopping and stop_reason is None:
         if ep - best_epoch > args.early_stopping:
-            break
+            stop_reason = "patience"
+    if stop_reason is None and ep == epochs - 1:
+        stop_reason = "cap"
+    if args.run_dir:
+        torch.save({'epoch': ep, 'state_dict': model.state_dict(), 'optimizer_state_dict': optimizer.state_dict(),
+                    'scheduler_state_dict': scheduler.state_dict(), 'rng_state': RU.rng_state(),
+                    'args': vars(args), 'step_ct': step_ct, 'train_times': train_times,
+                    'best_valid': best_valid, 'best_epoch': best_epoch, 'best_valid_by_channel': best_valid_by_channel,
+                    'train_l2': train_l2, 'valid_l2': valid_l2, 'valid_by_channel': valid_by_channel,
+                    'patience_rule': None if rule is None else rule.state_dict(), 'valid_history': _valid_hist,
+                    'stop_reason': stop_reason,
+                    'segments': _segments + [{"wall_seconds": time.time() - _t_script0, "commit": RU.git_commit(),
+                                              "gpu_peak_mb": (torch.cuda.max_memory_allocated(device) / 2**20
+                                                              if device.type == "cuda" else None),
+                                              "host": os.uname().nodename, "last_epoch": ep}]},
+                   _resume_path.with_suffix(".pt.tmp"))
+        os.replace(_resume_path.with_suffix(".pt.tmp"), _resume_path)
+    if stop_reason is not None:
+        break
+    if args.interrupt_after_epoch and ep + 1 >= args.interrupt_after_epoch:
+        print(f"--interrupt_after_epoch {args.interrupt_after_epoch}: leaving as a time-out would", flush=True)
+        raise SystemExit(0)
 
 stop = default_timer()
 train_time = stop - start
@@ -728,6 +910,33 @@ txt += ".txt"
 with open(os.path.join(root, txt), 'w') as f:
     f.write(summary)
 writer.flush()
+
+if args.run_dir:
+    _last = torch.load(_resume_path, map_location="cpu")
+    _segs = _last["segments"][:-1] + [{**_last["segments"][-1], "wall_seconds": time.time() - _t_script0}]
+    _wall = sum(s["wall_seconds"] for s in _segs)
+    _peaks = [s["gpu_peak_mb"] for s in _segs if s.get("gpu_peak_mb") is not None]
+    _best_scores = _valid_hist.get(best_epoch) if rule is not None else None
+    RU.write_final_json(os.path.join(root, "final.json"), {
+        "model": "DNO", "model_variant": model_variant, "run_dir": root,
+        "select_metric": args.select_metric,
+        "best_epoch": best_epoch + 1, "best_epoch_index0": best_epoch,
+        "best_valid_rmse_a": None if _best_scores is None else _best_scores["rmse_A"],
+        "best_valid_scores": _best_scores,
+        "best_valid_loss": best_valid / nvalid,
+        "stop_reason": _last["stop_reason"], "epochs_run": _last["epoch"] + 1, "max_epochs": epochs,
+        "patience": args.early_stopping, "min_delta_rel": args.min_delta_rel,
+        "lr_schedule_epochs": (args.lr_schedule_epochs if args.lr_schedule_epochs is not None else epochs)
+        if not args.step else None,
+        "lr_schedule_end": args.lr_schedule_end,
+        "wall_seconds": _wall, "gpu_hours": _wall / 3600.0 if device.type == "cuda" else 0.0,
+        "peak_gpu_mem_mb": max(_peaks) if _peaks else None, "segments": _segs,
+        "git_commit": RU.git_commit(), "git_commits": sorted({s["commit"] for s in _segs if s["commit"]}),
+        "parameter_counts": param_counts, "valid_event_ids": valid_ids, "test_split_loaded": not args.skip_test_eval,
+        "flags": vars(args),
+    })
+    print(f"final.json written: stop {_last['stop_reason']}, best epoch {best_epoch} (0-based), "
+          f"wall {_wall / 3600:.2f} h", flush=True)
 
 writer.close()
 
