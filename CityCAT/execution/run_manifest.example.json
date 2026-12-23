@@ -1,5 +1,5 @@
 {
-  "_comment": "Mesh-reuse equivalence test for the new CityCAT build on the 400-cell box (EXP_RAIN_QC_01_NewBuild). Work in a COPY of the folder. Rainfall_Data_2.txt and Rainfall_Data_3.txt must be byte-identical copies of Rainfall_Data_1.txt. R1 creates the mesh, R2 reuses it, R3 runs without a mesh flag; compare their outputs with analyse_citycat_performance.py compare-outputs. allow_unvalidated_reuse is true ONLY for this test.",
+  "_comment": "Mesh-reuse equivalence test for the new CityCAT build on the 400-cell box (EXP_RAIN_QC_01_NewBuild). Work in a COPY of the folder. Rainfall_Data_2.txt and Rainfall_Data_3.txt must be byte-identical copies of Rainfall_Data_1.txt. R1 creates the mesh, R2 reuses it, R3 runs without a mesh flag; compare their outputs with analyse_citycat_performance.py compare-outputs --runtime 900 --frequency 300 --expected-cells 400 (4 outputs T0-T3, 400 cells each; see README). allow_unvalidated_reuse is true ONLY for this test.",
   "schema_version": "1.0",
   "experiment_id": "EXP_RAIN_QC_01_NewBuild_MeshReuseTest",
   "description": "400-cell flat closed box, 900 s, output every 300 s, new build SHA-256 3259c268...",

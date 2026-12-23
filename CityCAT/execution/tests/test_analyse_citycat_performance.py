@@ -7,7 +7,9 @@ Run from the repository root:
 
 from __future__ import annotations
 
+import contextlib
 import csv
+import io
 import json
 import sys
 import tempfile
@@ -98,10 +100,15 @@ class TestLogParsing(unittest.TestCase):
         self.assertIsNone(rows[1]["log_write_start_local"])
 
     def test_non_monotonic_and_duplicate(self):
+        # v01 published the negative interval (asserted < 0 here). EX-CR05:
+        # non-monotonic or duplicated logs make the timings unreliable, so the
+        # log-derived columns are now left empty and the reason kept in flags.
         _, rows, perf = run_log("non_monotonic.log", runtime=300)
         self.assertTrue(any(f.startswith("non_monotonic") for f in perf["flags"]))
         self.assertIn("duplicate_output_entry:R1_C1_T1_5min.rsl", perf["flags"])
-        self.assertLess(rows[1]["output_interval_wallclock_s"], 0)
+        self.assertEqual(perf["timing_qc_status"], "unreliable")
+        self.assertNotIn("output_interval_wallclock_s", rows[1])
+        self.assertEqual(rows[1]["timing_qc_status"], "unreliable")
 
     def test_frequency_90s(self):
         init, rows, perf = run_log("frequency_90s.log", runtime=270, frequency=90.0, r=3, c=2)
@@ -232,33 +239,372 @@ class TestOutputsAndSchema(unittest.TestCase):
             self.assertEqual(json.loads((out / "analysis_report.json").read_text())["session_status"], "interrupted")
 
 
-class TestCompareOutputs(unittest.TestCase):
-    def _write(self, d: Path, k: int, depth: str, rows: int = 3) -> None:
-        d.mkdir(exist_ok=True)
-        with open(d / f"R1_C1_T{k}_{k * 5}min.rsl", "w") as fh:
-            fh.write(f"XCen YCen Depth Vx Vy T_{k * 300:.3f}_sec\r\n")
-            for i in range(rows):
-                fh.write(f"{i}.500 0.500 {depth} 0.000 0.000\r\n")
+def write_rsl(d: Path, k: int, *, r: int = 1, depth: str = "0.010", cells: int = 3, freq: float = 300.0,
+              header_t: float | None = None, minutes: str | None = None, rows: list[str] | None = None) -> Path:
+    """One synthetic RSL file (CRLF, CityCAT header and naming)."""
+    d.mkdir(parents=True, exist_ok=True)
+    t = k * freq
+    mins = minutes if minutes is not None else (f"{t / 60:g}")
+    f = d / f"R{r}_C1_T{k}_{mins}min.rsl"
+    with open(f, "w", newline="") as fh:
+        fh.write(f"XCen YCen Depth Vx Vy T_{(t if header_t is None else header_t):.3f}_sec\r\n")
+        if rows is None:
+            rows = [f"{446342.5 + 5 * i:.3f} 129217.500 {depth} 0.000 0.000" for i in range(cells)]
+        for line in rows:
+            fh.write(line + "\r\n")
+    return f
 
+
+def write_max_depth(d: Path, r: int = 1, cells: int = 3, depth: str = "0.010") -> Path:
+    f = d / f"R{r}_C1_max_depth.csv"
+    with open(f, "w", newline="") as fh:
+        fh.write("XCen,YCen,Depth\r\n")
+        for i in range(cells):
+            fh.write(f"{446342.5 + 5 * i:.3f},129217.500,{depth}\r\n")
+    return f
+
+
+def compare(a: Path, b: Path, n: int | None = 2, freq: float = 300.0, **kw) -> int:
+    expected = [(k, k * freq) for k in range(n)] if n is not None else None
+    return acp.compare_outputs(a, b, expected=expected, **kw)
+
+
+def read_rows(path: Path) -> list[dict]:
+    with open(path, newline="") as fh:
+        return list(csv.DictReader(fh))
+
+
+class TestCompareOutputs(unittest.TestCase):
+    def setUp(self):
+        self._td = tempfile.TemporaryDirectory()
+        self.root = Path(self._td.name)
+        self.a, self.b = self.root / "a", self.root / "b"
+
+    def tearDown(self):
+        self._td.cleanup()
+
+    def pair(self, n: int = 2, **kw) -> None:
+        for k in range(n):
+            write_rsl(self.a, k, r=1, **kw)
+            write_rsl(self.b, k, r=2, **kw)
+
+    # -- v01 tests, adapted to the EX-CR02 interface (expected outputs now required)
     def test_equal_and_different(self):
-        with tempfile.TemporaryDirectory() as td:
-            a, b, c = Path(td) / "a", Path(td) / "b", Path(td) / "c"
-            for k in (0, 1):
-                self._write(a, k, "0.010")
-                self._write(b, k, "0.010")
-                self._write(c, k, "0.012" if k else "0.010")
-            self.assertEqual(acp.compare_outputs(a, b, 0.0, Path(td) / "ab.csv"), 0)
-            self.assertEqual(acp.compare_outputs(a, c, 0.0, None), 1)
-            self.assertEqual(acp.compare_outputs(a, c, 0.005, None), 0)
-            self.assertEqual(header(Path(td) / "ab.csv"), acp.COMPARE_COLUMNS)
+        c = self.root / "c"
+        for k in (0, 1):
+            write_rsl(self.a, k, depth="0.010")
+            write_rsl(self.b, k, depth="0.010")
+            write_rsl(c, k, depth="0.012" if k else "0.010")
+        self.assertEqual(compare(self.a, self.b, out_csv=self.root / "ab.csv"), 0)
+        self.assertEqual(compare(self.a, c), 1)
+        self.assertEqual(compare(self.a, c, abs_tol_depth=0.005), 0)
+        self.assertEqual(header(self.root / "ab.csv"), acp.COMPARE_COLUMNS)
 
     def test_missing_file_and_row_count(self):
-        with tempfile.TemporaryDirectory() as td:
-            a, b = Path(td) / "a", Path(td) / "b"
-            self._write(a, 0, "0.010")
-            self._write(a, 1, "0.010")
-            self._write(b, 0, "0.010", rows=2)
-            self.assertEqual(acp.compare_outputs(a, b, 0.0, None), 1)
+        write_rsl(self.a, 0)
+        write_rsl(self.a, 1)
+        write_rsl(self.b, 0, cells=2)
+        self.assertEqual(compare(self.a, self.b), 1)
+
+    # -- EX-CR02 regressions
+    def test_header_only_files_are_different(self):
+        write_rsl(self.a, 0, rows=[])
+        write_rsl(self.b, 0, rows=[])
+        out = self.root / "x.csv"
+        self.assertEqual(compare(self.a, self.b, n=1, out_csv=out), 1)
+        r = read_rows(out)[0]
+        self.assertEqual(r["status"], "different")
+        self.assertIn("a: no data rows", r["reasons"])
+        self.assertEqual(r["max_abs_diff_depth"], "")  # nothing compared: no zero difference reported
+
+    def test_nan_coordinates_and_negative_depth_are_different(self):
+        write_rsl(self.a, 0, rows=["NaN NaN -5.0 0 0"])
+        write_rsl(self.b, 0, rows=["NaN NaN -5.0 0 0"])
+        out = self.root / "x.csv"
+        self.assertEqual(compare(self.a, self.b, n=1, out_csv=out), 1)
+        r = read_rows(out)[0]
+        self.assertEqual((r["nonfinite_rows_a"], r["negative_depth_rows_a"]), ("1", "1"))
+
+    def test_negative_depth_alone_is_different_unless_within_tolerance(self):
+        for d in (self.a, self.b):
+            write_rsl(d, 0, rows=["1.5 2.5 -0.0004 0 0", "6.5 2.5 0.1 0 0"])
+        self.assertEqual(compare(self.a, self.b, n=1), 1)
+        self.assertEqual(compare(self.a, self.b, n=1, neg_depth_tol=0.001), 0)
+
+    def test_identically_truncated_simulations_are_different(self):
+        self.pair(n=2)  # T0, T1 written in both; T2, T3 expected
+        out = self.root / "x.csv"
+        self.assertEqual(compare(self.a, self.b, n=4, out_csv=out), 1)
+        rows = {r["output_index"]: r for r in read_rows(out) if r["kind"] == "rsl"}
+        self.assertEqual(rows["2"]["reasons"], "missing in a | missing in b")
+
+    def test_duplicate_output_index_is_different(self):
+        self.pair(n=2)
+        write_rsl(self.a, 1, minutes="5.0")  # second file for T1
+        write_rsl(self.b, 1, r=2, minutes="5.0")
+        self.assertEqual(compare(self.a, self.b), 1)
+
+    def test_unexpected_output_index_is_different(self):
+        self.pair(n=3)
+        out = self.root / "x.csv"
+        self.assertEqual(compare(self.a, self.b, n=2, out_csv=out), 1)
+        self.assertIn("unexpected output index", [r for r in read_rows(out) if r["output_index"] == "2"][0]["reasons"])
+
+    def test_header_time_and_name_minutes_checked(self):
+        for k in range(2):
+            write_rsl(self.a, k, header_t=k * 300 + 7 if k == 1 else None)
+            write_rsl(self.b, k, r=2, header_t=k * 300 + 7 if k == 1 else None)
+        self.assertEqual(compare(self.a, self.b), 1)
+        c, d = self.root / "c", self.root / "d"
+        for k in range(2):
+            write_rsl(c, k, minutes="6" if k == 1 else None)
+            write_rsl(d, k, r=2, minutes="6" if k == 1 else None)
+        self.assertEqual(compare(c, d), 1)
+
+    def test_malformed_interior_rows_do_not_raise(self):
+        for bad in ("1.5 2.5 0.1 0", "1.5 2.5 abc 0 0", "1.5 2.5 0.1 0 0 9", "1.5 2.5 1_0 0 0", "1.5 2.5 0x1 0 0"):
+            with self.subTest(bad=bad):
+                a, b = self.root / f"a{abs(hash(bad))}", self.root / f"b{abs(hash(bad))}"
+                rows = ["1.5 7.5 0.1 0 0", bad, "1.5 12.5 0.1 0 0"]
+                write_rsl(a, 0, rows=rows)
+                write_rsl(b, 0, rows=rows)
+                out = a.parent / f"{a.name}.csv"
+                self.assertEqual(compare(a, b, n=1, out_csv=out), 1)
+                self.assertEqual(read_rows(out)[0]["malformed_rows_a"], "1")
+
+    def test_numeric_overflow_is_nonfinite(self):
+        rows = ["1.5 2.5 1e400 0 0"]
+        write_rsl(self.a, 0, rows=rows)
+        write_rsl(self.b, 0, rows=rows)
+        out = self.root / "x.csv"
+        self.assertEqual(compare(self.a, self.b, n=1, out_csv=out), 1)
+        self.assertEqual(read_rows(out)[0]["nonfinite_rows_a"], "1")
+
+    def test_windows_nonfinite_tokens(self):
+        tokens = ["nan", "NaN", "inf", "-Infinity", "INFINITY", "1.#IND", "-1.#IND", "1.#QNAN", "1.#INF",
+                  "-nan(ind)", "∞", "-∞"]
+        for i, tok in enumerate(tokens):
+            with self.subTest(token=tok):
+                self.assertEqual(acp.classify_token(tok)[0], "nonfinite")
+                a, b = self.root / f"ta{i}", self.root / f"tb{i}"
+                for d in (a, b):
+                    d.mkdir()
+                    with open(d / "R1_C1_T0_0min.rsl", "w", newline="", encoding="utf-8") as fh:
+                        fh.write(f"XCen YCen Depth Vx Vy T_0.000_sec\r\n1.5 2.5 0.1 {tok} 0\r\n")
+                out = self.root / f"t{i}.csv"
+                self.assertEqual(compare(a, b, n=1, out_csv=out), 1)
+                self.assertEqual(read_rows(out)[0]["nonfinite_rows_a"], "1")
+
+    def test_nonfinite_rows_counts_rows_not_columns(self):
+        rows = ["1.5 2.5 nan nan nan", "6.5 2.5 0.1 0 0"]
+        write_rsl(self.a, 0, rows=rows)
+        write_rsl(self.b, 0, rows=rows)
+        out = self.root / "x.csv"
+        compare(self.a, self.b, n=1, out_csv=out)
+        self.assertEqual(read_rows(out)[0]["nonfinite_rows_a"], "1")
+
+    def test_coordinate_mismatch_and_duplicates(self):
+        write_rsl(self.a, 0, rows=["1.5 2.5 0.1 0 0", "6.5 2.5 0.1 0 0"])
+        write_rsl(self.b, 0, rows=["1.5 2.5 0.1 0 0", "6.5 7.5 0.1 0 0"])
+        self.assertEqual(compare(self.a, self.b, n=1), 1)
+        c, d = self.root / "c", self.root / "d"
+        for x in (c, d):
+            write_rsl(x, 0, rows=["1.5 2.5 0.1 0 0", "1.5 2.5 0.1 0 0"])
+        out = self.root / "x.csv"
+        self.assertEqual(compare(c, d, n=1, out_csv=out), 1)
+        self.assertEqual(read_rows(out)[0]["duplicate_coordinates_a"], "1")
+
+    def test_row_count_must_match_across_outputs(self):
+        write_rsl(self.a, 0, cells=3)
+        write_rsl(self.b, 0, r=2, cells=3)
+        write_rsl(self.a, 1, cells=2)
+        write_rsl(self.b, 1, r=2, cells=2)
+        out = self.root / "x.csv"
+        self.assertEqual(compare(self.a, self.b, out_csv=out), 1)
+        self.assertIn("row counts differ between outputs", read_rows(out)[-1]["reasons"])
+
+    def test_max_depth_missing_in_one_directory(self):
+        self.pair(n=2)
+        write_max_depth(self.a)
+        out = self.root / "x.csv"
+        self.assertEqual(compare(self.a, self.b, out_csv=out), 1)
+        md = [r for r in read_rows(out) if r["kind"] == "max_depth"][0]
+        self.assertEqual(md["reasons"], "max-depth file missing in b")
+        write_max_depth(self.b, r=2)
+        self.assertEqual(compare(self.a, self.b), 0)
+        write_max_depth(self.b, r=2, depth="0.020")
+        self.assertEqual(compare(self.a, self.b), 1)
+        self.assertEqual(compare(self.a, self.b, abs_tol_depth=0.02), 0)
+
+    def test_velocity_tolerance_separate_and_recorded(self):
+        write_rsl(self.a, 0, rows=["1.5 2.5 0.1 0.000 0 "])
+        write_rsl(self.b, 0, r=2, rows=["1.5 2.5 0.1 0.004 0"])
+        out = self.root / "x.csv"
+        self.assertEqual(compare(self.a, self.b, n=1, abs_tol_depth=0.0, abs_tol_velocity=0.005, out_csv=out), 0)
+        self.assertEqual(compare(self.a, self.b, n=1, abs_tol_depth=0.01, abs_tol_velocity=0.001), 1)
+        res = read_rows(out)[-1]
+        self.assertEqual((res["kind"], res["status"]), ("result", "EQUAL"))
+        self.assertEqual((res["abs_tol_depth"], res["abs_tol_velocity"], res["neg_depth_tol"]), ("0", "0.005", "0"))
+
+    def test_without_expected_outputs_never_equal(self):
+        self.pair(n=2)
+        self.assertEqual(compare(self.a, self.b, n=None), 2)
+        with contextlib.redirect_stdout(io.StringIO()) as buf:
+            self.assertEqual(acp.main(["compare-outputs", "--dir-a", str(self.a), "--dir-b", str(self.b)]), 2)
+        self.assertIn("RESULT: NOT_VERIFIED", buf.getvalue())
+        self.assertIn("--runtime and --frequency", buf.getvalue())
+
+    def test_contradictory_expected_outputs_rejected(self):
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as cm:
+            acp.main(["compare-outputs", "--dir-a", str(self.a), "--dir-b", str(self.b), "--runtime", "900",
+                      "--frequency", "300", "--expected-outputs", "3"])
+        self.assertEqual(cm.exception.code, 2)
+
+    def test_directory_with_several_runs_needs_prefix(self):
+        self.pair(n=2)
+        write_rsl(self.a, 0, r=9)
+        self.assertEqual(compare(self.a, self.b), 1)
+        self.assertEqual(compare(self.a, self.b, prefix_a="R1_C1"), 0)
+
+    def test_400_cell_experiment(self):
+        """EXP_RAIN_QC_01_NewBuild: 900 s, output every 300 s -> T0..T3, 400 cells (20 x 20)."""
+        def grid(d: Path, r: int, cells: int = 400) -> None:
+            for k in range(4):
+                rows = [f"{446342.5 + 5 * (i // 20):.3f} {129217.5 + 5 * (i % 20):.3f} {0.001 * k:.3f} 0.000 0.000"
+                        for i in range(cells)]
+                write_rsl(d, k, r=r, rows=rows)
+            write_max_depth(d, r=r)
+        grid(self.a, 1)
+        grid(self.b, 2)
+        args = ["compare-outputs", "--dir-a", str(self.a), "--dir-b", str(self.b), "--runtime", "900",
+                "--frequency", "300", "--expected-cells", "400", "--out-csv", str(self.root / "x.csv")]
+        with contextlib.redirect_stdout(io.StringIO()) as buf:
+            self.assertEqual(acp.main(args), 0)
+        self.assertIn("RESULT: EQUAL", buf.getvalue())
+        rows = read_rows(self.root / "x.csv")
+        self.assertEqual([r["output_index"] for r in rows if r["kind"] == "rsl"], ["0", "1", "2", "3"])
+        self.assertTrue(all(r["rows_a"] == "400" for r in rows if r["kind"] == "rsl"))
+        c, d = self.root / "c", self.root / "d"
+        grid(c, 1, cells=399)
+        grid(d, 2, cells=399)
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(acp.main(args[:2] + [str(c), "--dir-b", str(d)] + args[5:]), 1)
+
+
+class TestTimingQC(unittest.TestCase):
+    SUMMARY = {"execution_status": "success", "cpu_total_s": "100.5", "cpu_time_source": "Process times read after exit",
+               "peak_working_set_bytes": str(2 * 1024**3), "peak_working_set_source": "GetProcessMemoryInfo.PeakWorkingSetSize after exit",
+               "qc_duration_s": "1.25", "mesh_bookkeeping_s": "0.5", "backup_duration_s": ""}
+
+    def ctx(self, **kw) -> "acp.RunContext":
+        base = dict(session_id="S", run_id="R", rainfall_id=1, config_id=1, frequency_s=300.0, runtime_s=600.0,
+                    expected=[(0, 0.0), (1, 300.0), (2, 600.0)], end_to_end_s=150.0,
+                    end_to_end_source="System.Diagnostics.Stopwatch (launch to process exit)", summary=dict(self.SUMMARY))
+        base.update(kw)
+        return acp.RunContext(**base)
+
+    def assert_process_metrics_kept(self, perf: dict) -> None:
+        self.assertEqual(perf["end_to_end_s"], 150.0)
+        self.assertEqual(perf["cpu_total_s"], 100.5)
+        self.assertEqual(perf["peak_working_set_gib"], 2.0)
+        self.assertEqual(perf["qc_duration_s"], 1.25)
+        self.assertIn("end_to_end_s=exact_stopwatch", perf["timing_provenance"])
+
+    def test_clean_log_is_ok_with_provenance(self):
+        init, rows, perf = acp.analyse_run(self.ctx(expected=[(0, 0.0), (1, 300.0)]), (LOGS / "prompt_example.log").read_text())
+        self.assertEqual(perf["timing_qc_status"], "ok")
+        self.assertEqual(init["timing_qc_status"], "ok")
+        self.assertEqual([r["timing_qc_status"] for r in rows], ["ok", "ok"])
+        self.assertIn("mesh_phase_s=log_measured_1s", init["timing_provenance"])
+        self.assertIn("output_interval_wallclock_s=log_measured_1s", rows[1]["timing_provenance"])
+        self.assertIn("mesh_bookkeeping_s=exact_stopwatch", perf["timing_provenance"])
+        self.assertNotIn("backup_duration_s", perf["timing_provenance"])  # empty column: no label
+
+    def test_other_run_entries_excluded_from_timings(self):
+        _, rows, perf = acp.analyse_run(self.ctx(), (LOGS / "mixed_run_entries.log").read_text())
+        self.assertIn("log_run_mismatch:R7_C1_T1_5min.rsl", perf["flags"])
+        self.assertEqual(rows[1]["file_name"], "R1_C1_T1_5min.rsl")  # not the R7 entry logged first
+        self.assertEqual(perf["logged_outputs"], 3)
+        self.assertEqual(perf["timing_qc_status"], "unreliable")
+        self.assertIsNone(perf["output_phase_s"])
+        self.assertNotIn("output_interval_wallclock_s", rows[1])
+        self.assert_process_metrics_kept(perf)
+        # the only output entry belongs to another run: nothing is attributed
+        _, rows, perf = acp.analyse_run(self.ctx(expected=[(0, 0.0)]), (LOGS / "other_run_files.log").read_text())
+        self.assertEqual(rows[0]["status"], "not_in_log")
+        self.assertEqual(perf["logged_outputs"], 0)
+
+    def test_stale_log_unreliable_and_columns_empty(self):
+        init, rows, perf = acp.analyse_run(self.ctx(launch_local=datetime(2026, 12, 19, 9, 0, 0)),
+                                           (LOGS / "stale_previous_day.log").read_text())
+        self.assertEqual(perf["timing_qc_status"], "unreliable")
+        for c in acp.PERF_LOG_DERIVED:
+            self.assertIsNone(perf[c], c)
+        for c in acp.INIT_LOG_DERIVED:
+            self.assertIsNone(init[c], c)
+        self.assertNotIn("log_write_start_local", rows[0])
+        self.assertIn("log_predates_launch_possible_stale_log", perf["flags"])
+        self.assertIn("log_derived_timings_suppressed:unreliable", perf["flags"])
+        self.assert_process_metrics_kept(perf)
+
+    def test_runner_log_status_makes_timings_unreliable(self):
+        sm = dict(self.SUMMARY, citycat_log_status="mismatch_other_run_files")
+        _, _, perf = acp.analyse_run(self.ctx(summary=sm), (LOGS / "prompt_example.log").read_text())
+        self.assertEqual(perf["timing_qc_status"], "unreliable")
+
+    def test_utc_offset_change_unreliable(self):
+        _, _, perf = acp.analyse_run(self.ctx(flags=["utc_offset_changed_during_run_mixed_clock_values_unreliable"]),
+                                     (LOGS / "prompt_example.log").read_text())
+        self.assertEqual(perf["timing_qc_status"], "unreliable")
+        self.assert_process_metrics_kept(perf)
+
+    def test_non_monotonic_unreliable_process_metrics_kept(self):
+        init, rows, perf = acp.analyse_run(self.ctx(), (LOGS / "non_monotonic.log").read_text())
+        self.assertEqual(perf["timing_qc_status"], "unreliable")
+        self.assertIsNone(init["mesh_phase_s"])
+        self.assertTrue(all(r["timing_qc_status"] == "unreliable" for r in rows))
+        self.assert_process_metrics_kept(perf)
+
+    def test_missing_log_unavailable_process_metrics_kept(self):
+        init, rows, perf = acp.analyse_run(self.ctx(), None)
+        self.assertEqual(perf["timing_qc_status"], "unavailable")
+        self.assertEqual(init["timing_qc_status"], "unavailable")
+        self.assertTrue(all(r["timing_qc_status"] == "unavailable" for r in rows))
+        self.assert_process_metrics_kept(perf)
+
+    def test_negative_estimate_beyond_resolution_marks_row_unreliable(self):
+        text = (LOGS / "incomplete_run.log").read_text()
+        # T1 file last written 3 s before its log write-start: impossible beyond the 1 s resolution
+        mt = {"R1_C1_T0_0min.rsl": datetime(2026, 12, 19, 10, 0, 14), "R1_C1_T1_5min.rsl": datetime(2026, 12, 19, 10, 1, 9),
+              "R1_C1_T2_10min.rsl": datetime(2026, 12, 19, 10, 2, 23)}
+        _, rows, perf = acp.analyse_run(self.ctx(mtimes=mt), text)
+        self.assertEqual(rows[1]["timing_qc_status"], "unreliable")
+        self.assertNotIn("write_duration_est_s", rows[1])
+        self.assertEqual(rows[1]["output_interval_wallclock_s"], 60.0)  # log-measured interval is kept
+        self.assertEqual(rows[0]["timing_qc_status"], "ok_with_warnings")  # run is incomplete -> warnings
+        self.assertEqual(rows[0]["write_duration_est_s"], 2.0)
+        self.assertIsNone(perf["sum_write_est_s"])
+        self.assertEqual(perf["timing_qc_status"], "ok_with_warnings")
+        self.assertIn("unreliable_timestep_estimates:1", perf["flags"])
+
+    def test_negative_solver_estimate_beyond_resolution(self):
+        text = (LOGS / "incomplete_run.log").read_text()
+        # T0 apparently still being written 63 s after its start, i.e. after T1 started (10:01:12)
+        mt = {"R1_C1_T0_0min.rsl": datetime(2026, 12, 19, 10, 1, 15)}
+        _, rows, perf = acp.analyse_run(self.ctx(mtimes=mt), text)
+        self.assertEqual(rows[1]["timing_qc_status"], "unreliable")
+        self.assertNotIn("solver_and_overhead_est_s", rows[1])
+        self.assertIn("negative_solver_estimate_beyond_clock_resolution", rows[1]["flags"])
+
+    def test_interrupted_run_end_to_end_is_lower_bound(self):
+        sm = dict(self.SUMMARY, execution_status="interrupted", cpu_time_source="last monitoring sample (lower bound)")
+        _, _, perf = acp.analyse_run(self.ctx(summary=sm, end_to_end_source="System.Diagnostics.Stopwatch (launch to interruption)"),
+                                     (LOGS / "incomplete_run.log").read_text())
+        self.assertIn("end_to_end_s=lower_bound_stopwatch_until_termination", perf["timing_provenance"])
+        self.assertIn("cpu_total_s=lower_bound_last_sample", perf["timing_provenance"])
+
+    def test_definitions_state_intervals_are_not_numerical_timesteps(self):
+        self.assertIn("not per numerical timestep", acp.DEFINITIONS["output_interval_not_numerical_timestep"])
 
 
 if __name__ == "__main__":

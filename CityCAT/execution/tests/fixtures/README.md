@@ -17,4 +17,5 @@ specification.
 | `frequency_60s.log`, `frequency_90s.log` | other output frequencies (`T1_1.5min` naming) |
 | `stale_previous_day.log` | log from the day before the runner launch |
 | `other_run_files.log` | output names of a different rainfall ID |
+| `mixed_run_entries.log` | entries of this run interleaved with one entry of another rainfall ID (`R7_C1_T1`) |
 | `unrecognised_events.log` | **hypothetical** `Loading mesh` / `Mesh loaded` lines (not observed in any real log) to test reporting of unknown events |

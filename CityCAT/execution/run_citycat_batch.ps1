@@ -39,8 +39,11 @@
     powershell.exe -NoProfile -ExecutionPolicy Bypass -File run_citycat_batch.ps1 -Manifest run_manifest.json -ValidateOnly
 
 .NOTES
-    Exit codes: 0 all requested runs validated or skipped because already done;
-                1 at least one run failed, was incomplete or was not run;
+    Exit codes: 0 all requested runs validated, or skipped because the run
+                  registry shows the same outputs were already validated;
+                1 at least one run failed, was incomplete, was not run or was
+                  blocked by existing unverified outputs (with -ValidateOnly:
+                  pre-flight passed but at least one run would be blocked);
                 2 manifest, pre-flight or lock error (nothing launched);
                 3 interrupted.
 #>
@@ -75,6 +78,7 @@ $script:SummaryColumns = @(
     'exit_code', 'exit_code_source',
     'launch_local', 'launch_utc', 'end_local', 'end_utc',
     'wall_clock_s', 'wall_clock_source',
+    'qc_duration_s', 'mesh_bookkeeping_s', 'backup_duration_s',
     'cpu_total_s', 'cpu_user_s', 'cpu_kernel_s', 'cpu_time_source',
     'mean_cpu_cores_used',
     'peak_working_set_bytes', 'peak_working_set_source',
@@ -94,7 +98,7 @@ $script:ResourceColumns = @(
 )
 $script:InventoryColumns = @(
     'session_id', 'run_id', 'file_name', 'relative_path', 'kind', 'output_index', 'sim_time_s',
-    'size_bytes', 'last_write_utc', 'last_write_local', 'creation_utc'
+    'size_bytes', 'last_write_utc', 'last_write_local', 'creation_utc', 'origin'
 )
 $script:ValidationColumns = @(
     'session_id', 'run_id', 'output_index', 'expected_time_s', 'file_name', 'present',
@@ -109,7 +113,8 @@ $script:ObservationColumns = @(
 )
 $script:RegistryColumns = @(
     'recorded_utc', 'session_id', 'experiment_id', 'run_id', 'rainfall_id', 'config_id',
-    'run_status', 'output_directory'
+    'run_status', 'output_directory',
+    'executable_sha256', 'config_sha256', 'rainfall_sha256', 'output_file_count', 'output_fingerprint'
 )
 
 # ---------------------------------------------------------------------------
@@ -855,36 +860,130 @@ function New-SummaryRow {
 }
 
 function Complete-Run {
-    param($Ctx, $Run, $Row, $Meta)
-    Add-CsvRow $Ctx.SummaryCsv $script:SummaryColumns $Row
+    <# Order: metadata (final status) -> timed per-run backup -> summary row
+       (with backup_duration_s) -> metadata again -> registry. The per-run
+       backup therefore holds this run's metadata but not yet its summary
+       row; the session-end backups copy the complete CSV files. #>
+    param($Ctx, $Run, $Row, $Meta, $Plan)
     if ($Meta) {
         $Meta.summary = $Row
         $Meta.metadata_written_utc = (Get-Date).ToUniversalTime().ToString('o')
         Write-JsonFile $Meta.metadata_path $Meta
     }
+    if ($Ctx.BackupEnabled) {
+        $bsw = [System.Diagnostics.Stopwatch]::StartNew()
+        Invoke-Backup $Ctx
+        $bsw.Stop()
+        $Row.backup_duration_s = $bsw.Elapsed.TotalSeconds
+    }
+    Add-CsvRow $Ctx.SummaryCsv $script:SummaryColumns $Row
+    if ($Meta) {
+        $Meta.summary = $Row
+        Write-JsonFile $Meta.metadata_path $Meta
+    }
     if ($Row.execution_status -ne 'not_launched' -or $Row.run_status -like 'skipped*') {
+        $files = Get-RunOutputFiles $Ctx $Run.rainfall_id $Run.config_id
         Add-CsvRow $Ctx.RegistryCsv $script:RegistryColumns ([ordered]@{
             recorded_utc = (Get-Date).ToUniversalTime().ToString('o'); session_id = $Ctx.SessionId
             experiment_id = $Ctx.ExperimentId; run_id = $Run.run_id; rainfall_id = $Run.rainfall_id
-            config_id = $Run.config_id; run_status = $Row.run_status; output_directory = $Row.output_directory })
+            config_id = $Run.config_id; run_status = $Row.run_status; output_directory = $Row.output_directory
+            executable_sha256 = $Ctx.ExeSha; config_sha256 = (Get-Prop $Plan 'config_sha256'); rainfall_sha256 = (Get-Prop $Plan 'rainfall_sha256')
+            output_file_count = $files.Count; output_fingerprint = (Get-OutputFingerprint $files) })
     }
     Write-RunnerEvent ("{0}: {1} (exit={2}, wall={3}s, outputs {4}/{5})" -f $Run.run_id, $Row.run_status, (Format-Value $Row.exit_code), (Format-Value $Row.wall_clock_s), (Format-Value $Row.valid_outputs), (Format-Value $Row.expected_outputs))
-    Invoke-Backup $Ctx
 }
 
-function Test-ExistingOutputs {
-    param($Ctx, $Run)
-    $dirs = Get-OutputDirectories $Ctx $Run.rainfall_id $Run.config_id
-    $found = @()
-    foreach ($k in @('legacy', 'flat')) {
-        $map = Get-RslFiles $dirs[$k] $Run.rainfall_id $Run.config_id
-        if ($map.Count -gt 0) { $found += "$($map.Count) RSL file(s) in $($dirs[$k])" }
+function Get-RunOutputFiles {
+    <# Every existing output file of one run in both layouts: all files in
+       R{r}C{c}_SurfaceMaps and every R{r}_C{c}_* file (RSL, max-depth or
+       other) in the flat output directory. #>
+    param($Ctx, [int]$R, [int]$C)
+    $dirs = Get-OutputDirectories $Ctx $R $C
+    $list = New-Object System.Collections.ArrayList
+    $specs = @(
+        @{ dir = $dirs.legacy; pattern = '*'; prefix = ([System.IO.Path]::GetFileName($dirs.legacy) + '/') },
+        @{ dir = $dirs.flat; pattern = ('R{0}_C{1}_*' -f $R, $C); prefix = '' }
+    )
+    foreach ($sp in $specs) {
+        if (-not (Test-Path -LiteralPath $sp.dir -PathType Container)) { continue }
+        foreach ($f in [System.IO.Directory]::GetFiles($sp.dir, $sp.pattern)) {
+            $fi = New-Object System.IO.FileInfo($f)
+            # GetFiles patterns also match 8.3 short names on Windows: re-check the long name.
+            if ($sp.prefix -eq '' -and -not $fi.Name.StartsWith(('R{0}_C{1}_' -f $R, $C), [System.StringComparison]::OrdinalIgnoreCase)) { continue }
+            [void]$list.Add([pscustomobject]@{ path = $fi.FullName; rel = $sp.prefix + $fi.Name; name = $fi.Name
+                size = $fi.Length; mtime_ticks = $fi.LastWriteTimeUtc.Ticks })
+        }
     }
-    return $found
+    return , $list
+}
+
+function Get-OutputFingerprint {
+    <# SHA-256 over 'relative path|size|last-write ticks (UTC)' of every
+       output file, ordinal-sorted. Detects added, removed, resized or
+       rewritten files without reading their contents. #>
+    param($Files)
+    $lines = [string[]]@($Files | ForEach-Object { '{0}|{1}|{2}' -f $_.rel, $_.size.ToString($script:Inv), $_.mtime_ticks.ToString($script:Inv) })
+    [System.Array]::Sort($lines, [System.StringComparer]::Ordinal)
+    $bytes = [System.Text.Encoding]::UTF8.GetBytes(($lines -join "`n"))
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try { return (-join ($sha.ComputeHash($bytes) | ForEach-Object { $_.ToString('x2') })) } finally { $sha.Dispose() }
+}
+
+function Find-ValidatedRegistryEntry {
+    <# A registry entry qualifies only if it is completed_validated for the
+       same rainfall/config with the same executable, config and rainfall
+       SHA-256 and the output files are unchanged since it was recorded. #>
+    param($Ctx, $Run, $Plan, $Files)
+    $res = @{ match = $null; reason = 'run_registry.csv does not exist' }
+    if (-not (Test-Path -LiteralPath $Ctx.RegistryCsv -PathType Leaf)) { return $res }
+    $fp = Get-OutputFingerprint $Files
+    $cands = @(Import-Csv -LiteralPath $Ctx.RegistryCsv | Where-Object {
+            $_.rainfall_id -eq [string]$Run.rainfall_id -and $_.config_id -eq [string]$Run.config_id -and $_.run_status -eq 'completed_validated' })
+    if ($cands.Count -eq 0) { $res.reason = "no completed_validated entry for rainfall $($Run.rainfall_id) / config $($Run.config_id) in run_registry.csv"; return $res }
+    $why = @()
+    for ($i = $cands.Count - 1; $i -ge 0; $i--) {
+        $e = $cands[$i]
+        $m = @()
+        if ($e.executable_sha256 -ne $Ctx.ExeSha) { $m += 'executable SHA-256 differs' }
+        if ($e.config_sha256 -ne (Get-Prop $Plan 'config_sha256')) { $m += 'config SHA-256 differs' }
+        if ($e.rainfall_sha256 -ne (Get-Prop $Plan 'rainfall_sha256')) { $m += 'rainfall SHA-256 differs' }
+        if ($e.output_fingerprint -ne $fp -or $e.output_file_count -ne [string]$Files.Count) { $m += 'output files changed since validation (names, sizes or last-write times differ)' }
+        if ($m.Count -eq 0) { $res.match = $e; $res.reason = "validated in session $($e.session_id) at $($e.recorded_utc)"; return $res }
+        $why += "session $($e.session_id): $($m -join ', ')"
+    }
+    $res.reason = 'completed_validated registry entries do not match: ' + ($why -join '; ')
+    return $res
+}
+
+function Get-ExistingOutputState {
+    <# state: none | previously_validated | unverified. Existing outputs are
+       never overwritten, deleted or moved. #>
+    param($Ctx, $Run, $Plan)
+    $files = Get-RunOutputFiles $Ctx $Run.rainfall_id $Run.config_id
+    $st = [ordered]@{ state = 'none'; file_count = $files.Count; rsl_files = 0; max_depth_files = 0
+        files = @($files | Select-Object -First 20 | ForEach-Object { $_.rel }); output_directory = ''; detail = '' }
+    if ($files.Count -eq 0) { return $st }
+    $st.rsl_files = @($files | Where-Object { $_.name -like '*.rsl' }).Count
+    $st.max_depth_files = @($files | Where-Object { $_.name -like '*_max_depth.csv' }).Count
+    $dirs = @($files | ForEach-Object { [System.IO.Path]::GetDirectoryName($_.path) } | Select-Object -Unique)
+    $st.output_directory = ($dirs -join ';')
+    $desc = '{0} existing output file(s) ({1} RSL, {2} max-depth) in {3}' -f $files.Count, $st.rsl_files, $st.max_depth_files, $st.output_directory
+    $reg = Find-ValidatedRegistryEntry $Ctx $Run $Plan $files
+    if ($null -ne $reg.match) {
+        $st.state = 'previously_validated'
+        $st.detail = "$desc; $($reg.reason)"
+    } else {
+        $st.state = 'unverified'
+        $st.detail = "$desc; not proven complete: $($reg.reason)"
+    }
+    return $st
 }
 
 function Invoke-OutputValidation {
-    param($Ctx, $Run, $Row, $Plan)
+    <# PreLaunch: output files present immediately before launch, keyed by
+       full path (size, last-write ticks). A file whose entry is unchanged
+       after the run is pre-existing, not produced by this run. #>
+    param($Ctx, $Run, $Row, $Plan, $PreLaunch = @{})
     $dirs = Get-OutputDirectories $Ctx $Run.rainfall_id $Run.config_id
     $legacyMap = Get-RslFiles $dirs.legacy $Run.rainfall_id $Run.config_id
     $flatMap = Get-RslFiles $dirs.flat $Run.rainfall_id $Run.config_id
@@ -910,17 +1009,23 @@ function Invoke-OutputValidation {
             elseif ($fi.Name -like '*_max_depth.csv') { $kind = 'max_depth' }
             $totalBytes += $fi.Length
             if ($layout -eq 'legacy') { $rel = [System.IO.Path]::GetFileName($outDir) + '/' + $fi.Name } else { $rel = $fi.Name }
+            $origin = 'created_during_run'
+            if ($PreLaunch.ContainsKey($fi.FullName)) {
+                $pre = $PreLaunch[$fi.FullName]
+                if ($pre.size -eq $fi.Length -and $pre.mtime_ticks -eq $fi.LastWriteTimeUtc.Ticks) { $origin = 'pre_existing_unchanged' } else { $origin = 'pre_existing_modified' }
+            }
             Add-CsvRow $Ctx.InventoryCsv $script:InventoryColumns ([ordered]@{
                 session_id = $Ctx.SessionId; run_id = $Run.run_id; file_name = $fi.Name; relative_path = $rel; kind = $kind
                 output_index = $idx; sim_time_s = $t; size_bytes = $fi.Length
                 last_write_utc = $fi.LastWriteTimeUtc.ToString('o'); last_write_local = $fi.LastWriteTime.ToString('o')
-                creation_utc = $fi.CreationTimeUtc.ToString('o') })
+                creation_utc = $fi.CreationTimeUtc.ToString('o'); origin = $origin })
         }
     }
     $Row.total_output_bytes = $totalBytes
 
     $missing = @(); $invalid = @(); $nonfinite = @(); $valid = 0
     $results = @()
+    $preUnchanged = @{}
     foreach ($e in $Plan.expected) {
         $v = [ordered]@{ session_id = $Ctx.SessionId; run_id = $Run.run_id; output_index = $e.index; expected_time_s = $e.time_s
             file_name = ''; present = $false; validation_level = $Ctx.ValidationLevel; valid = $false; errors = '' }
@@ -930,6 +1035,13 @@ function Invoke-OutputValidation {
             $v.file_name = $f.name; $v.present = $true
             foreach ($k in @('size_bytes', 'header_ok', 'header_time_s', 'time_ok', 'name_minutes_ok', 'first_row_ok', 'last_row_ok', 'data_rows', 'nonfinite_found')) { $v[$k] = $t[$k] }
             $v.errors = ($t.errors -join '; ')
+            if ($PreLaunch.ContainsKey($f.path)) {
+                $pre = $PreLaunch[$f.path]; $fi = New-Object System.IO.FileInfo($f.path)
+                if ($pre.size -eq $fi.Length -and $pre.mtime_ticks -eq $fi.LastWriteTimeUtc.Ticks) {
+                    $v.errors = (@($v.errors, 'pre-existing file unchanged by this run (not produced by it)') | Where-Object { $_ }) -join '; '
+                    $preUnchanged[$e.index] = $true
+                }
+            }
             if ($t.nonfinite_found) { $nonfinite += $e.index }
         } else {
             $missing += $e.index
@@ -952,6 +1064,7 @@ function Invoke-OutputValidation {
         $v.rows_consistent = $consistent
         $structOk = $v.header_ok -and $v.time_ok -and $v.first_row_ok -and $v.last_row_ok -and ($v.name_minutes_ok -ne $false) -and ($consistent -ne $false)
         if ($Ctx.ValidationLevel -eq 'full' -and ($null -eq $v['data_rows'] -or [int64]$v['data_rows'] -lt 1)) { $structOk = $false }
+        if ($preUnchanged.ContainsKey($v.output_index)) { $structOk = $false }
         $v.valid = [bool]$structOk
         if ($structOk) { $valid++ } else { $invalid += $v.output_index }
     }
@@ -994,11 +1107,18 @@ function Invoke-CityCatRun {
     $row.simulation_runtime_s = $Plan.runtime_s; $row.output_frequency_s = $Plan.frequency_s
     $row.expected_outputs = $Plan.expected.Count
 
-    $existing = @(Test-ExistingOutputs $Ctx $Run)
-    if ($existing.Count -gt 0) {
-        $row.run_status = 'skipped_existing_outputs'
-        $row.message = 'not run, outputs already present (never overwritten): ' + ($existing -join '; ')
-        Complete-Run $Ctx $Run $row $null
+    # An existing output file is not proof of a completed simulation.
+    $existing = Get-ExistingOutputState $Ctx $Run $Plan
+    if ($existing.state -ne 'none') {
+        $row.output_directory = $existing.output_directory
+        if ($existing.state -eq 'previously_validated') {
+            $row.run_status = 'skipped_previously_validated'
+            $row.message = 'not run, outputs previously validated and unchanged (never overwritten): ' + $existing.detail
+        } else {
+            $row.run_status = 'blocked_existing_unverified_outputs'
+            $row.message = 'not run, existing outputs are not verified as a completed run; they were left untouched (move them aside to rerun): ' + $existing.detail
+        }
+        Complete-Run $Ctx $Run $row $null $Plan
         return $row
     }
 
@@ -1018,21 +1138,29 @@ function Invoke-CityCatRun {
         preflight_warnings = $Plan.warnings
     }
 
-    # Mesh checks before anything is changed.
+    # Mesh checks before anything is changed. Runner overhead is timed
+    # separately from the CityCAT process (wall_clock_s).
+    $meshSw = New-Object System.Diagnostics.Stopwatch
     $meshCheck = $null
     if ($Run.mesh_mode -eq 'reuse') {
+        $meshSw.Start()
         $meshCheck = Test-MeshReuse $Ctx $Plan.config
+        $meshSw.Stop()
+        $row.mesh_bookkeeping_s = $meshSw.Elapsed.TotalSeconds
         $meta.mesh_check = $meshCheck
         $row.mesh_status = $meshCheck.status
         if (-not $meshCheck.ok) {
             $row.run_status = $meshCheck.status
             $row.message = ($meshCheck.reasons -join '; ')
             $meta.status = $row.run_status
-            Complete-Run $Ctx $Run $row $meta
+            Complete-Run $Ctx $Run $row $meta $Plan
             return $row
         }
     } elseif ($Run.mesh_mode -eq 'create') {
+        $meshSw.Start()
         Suspend-MeshRecord $Ctx $Run.run_id
+        $meshSw.Stop()
+        $row.mesh_bookkeeping_s = $meshSw.Elapsed.TotalSeconds
         $row.mesh_status = 'create_pending'
     }
 
@@ -1058,6 +1186,21 @@ function Invoke-CityCatRun {
     $argString = Join-ProcessArguments $allArgs
     $meta.command_line = $row.command_line
     $meta.process_file = $filePath; $meta.process_arguments = $argString
+
+    # Snapshot of every output file of this run immediately before launch.
+    # Normally empty (existing outputs skip or block the run above); files
+    # that appeared since that check block the launch, and any file still
+    # unchanged after the run would be reported as pre-existing.
+    $preLaunch = @{}
+    foreach ($f in (Get-RunOutputFiles $Ctx $Run.rainfall_id $Run.config_id)) { $preLaunch[$f.path] = $f }
+    $meta.pre_launch_output_files = @($preLaunch.Values | ForEach-Object { [ordered]@{ path = $_.path; size_bytes = $_.size; last_write_ticks_utc = $_.mtime_ticks } })
+    if ($preLaunch.Count -gt 0) {
+        $row.run_status = 'blocked_existing_unverified_outputs'
+        $row.message = "not run, $($preLaunch.Count) output file(s) of this run appeared after the existence check; left untouched"
+        $meta.status = $row.run_status
+        Complete-Run $Ctx $Run $row $meta $Plan
+        return $row
+    }
 
     $stdoutPath = [System.IO.Path]::Combine($runDir, 'stdout.txt')
     $stderrPath = [System.IO.Path]::Combine($runDir, 'stderr.txt')
@@ -1275,11 +1418,15 @@ function Invoke-CityCatRun {
             $touchedInputs = @($changes | Where-Object { $Ctx.InputNames -contains $_.name -or $_.name -eq [System.IO.Path]::GetFileName($Plan.config_path) -or $_.name -eq [System.IO.Path]::GetFileName($Plan.rainfall_path) })
             if ($touchedInputs.Count -gt 0) { Write-RunnerEvent "$($Run.run_id): input file(s) changed during the run: $(($touchedInputs | ForEach-Object { $_.name }) -join ', ')" 'WARN' }
 
-            $val = Invoke-OutputValidation $Ctx $Run $row $Plan
+            $qcSw = [System.Diagnostics.Stopwatch]::StartNew()
+            $val = Invoke-OutputValidation $Ctx $Run $row $Plan $preLaunch
+            $qcSw.Stop()
+            $row.qc_duration_s = $qcSw.Elapsed.TotalSeconds
             $meta.validation_notes = $val.notes
             $meta.max_depth_check = $val.max_depth
 
             # Mesh bookkeeping.
+            $meshSw.Start()
             if ($Run.mesh_mode -eq 'create') {
                 if ($row.execution_status -eq 'success') {
                     $rec = Save-MeshRecord $Ctx $Run $Plan.config $changes @([System.IO.Path]::GetFileName($Plan.config_path), [System.IO.Path]::GetFileName($Plan.rainfall_path))
@@ -1295,6 +1442,8 @@ function Invoke-CityCatRun {
                 }
                 if ($modified.Count -gt 0) { $row.mesh_status = $meshCheck.status + ';mesh_modified_during_run:' + ($modified -join ',') }
             }
+            $meshSw.Stop()
+            if ($Run.mesh_mode -ne 'none') { $row.mesh_bookkeeping_s = $meshSw.Elapsed.TotalSeconds }
 
             $msgs = @()
             if ($runnerError) { $msgs += "runner error: $runnerError" }
@@ -1312,7 +1461,7 @@ function Invoke-CityCatRun {
             $row.message = ($msgs -join ' | ')
             $meta.status = $row.run_status
         }
-        Complete-Run $Ctx $Run $row $meta
+        Complete-Run $Ctx $Run $row $meta $Plan
     }
     return $row
 }
@@ -1538,6 +1687,13 @@ function Invoke-Main {
             $session.inputs[$in.key] = $entry
         }
         if ($layout -eq 'flat' -and -not (Test-Path -LiteralPath $ctx.FlatDir -PathType Container)) { $pfErr += "flat_output_directory does not exist: $($ctx.FlatDir)" }
+        if (Test-Path -LiteralPath $ctx.RegistryCsv -PathType Leaf) {
+            $sr = New-Object System.IO.StreamReader($ctx.RegistryCsv)
+            try { $regHeader = $sr.ReadLine() } finally { $sr.Dispose() }
+            if ($regHeader -ne ($script:RegistryColumns -join ',')) {
+                $pfErr += "run_registry.csv has a different column layout (older runner version): $($ctx.RegistryCsv). Move it aside to start a new registry; its entries cannot be used to skip runs."
+            }
+        }
         try {
             $root = [System.IO.Path]::GetPathRoot($workDir)
             $di = New-Object System.IO.DriveInfo($root)
@@ -1598,12 +1754,17 @@ function Invoke-Main {
                     $plan.errors += 'mesh reuse requested but no mesh record exists and no earlier run in this manifest creates one'
                 }
             }
-            $existing = @(Test-ExistingOutputs $ctx $r)
-            if ($existing.Count -gt 0) { $plan.warnings += 'outputs already exist; this run will be skipped: ' + ($existing -join '; ') }
+            $plan.existing_outputs = [ordered]@{ state = 'not_checked' }
+            if ($pfErr.Count -eq 0) {
+                $plan.existing_outputs = Get-ExistingOutputState $ctx $r $plan
+                if ($plan.existing_outputs.state -eq 'previously_validated') { $plan.warnings += 'will be skipped (skipped_previously_validated): ' + $plan.existing_outputs.detail }
+                elseif ($plan.existing_outputs.state -eq 'unverified') { $plan.warnings += 'will be BLOCKED (blocked_existing_unverified_outputs): ' + $plan.existing_outputs.detail }
+            }
             $plan.command_line = '{0} -r {1} -c {2}{3}' -f [System.IO.Path]::GetFileName($ctx.ExePath), $r.rainfall_id, $r.config_id, $(if ($r.mesh_mode -eq 'create') { ' -cmesh' } elseif ($r.mesh_mode -eq 'reuse') { ' -rmesh' } else { '' })
             $plans[$r.run_id] = $plan
             $session.preflight.runs += [ordered]@{ run_id = $r.run_id; command_line = $plan.command_line; expected_outputs = @($plan.expected).Count
-                runtime_s = Get-Prop $plan 'runtime_s'; frequency_s = Get-Prop $plan 'frequency_s'; errors = $plan.errors; warnings = $plan.warnings }
+                runtime_s = Get-Prop $plan 'runtime_s'; frequency_s = Get-Prop $plan 'frequency_s'
+                existing_outputs = $plan.existing_outputs; errors = $plan.errors; warnings = $plan.warnings }
         }
         $session.preflight.errors = $pfErr
         $session.preflight.warnings += $pfWarn
@@ -1617,9 +1778,15 @@ function Invoke-Main {
 
         if ($ValidateOnly) {
             foreach ($r in $runs) { Write-RunnerEvent "planned: $($plans[$r.run_id].command_line)" }
-            $session.status = $(if ($pfErr.Count -eq 0 -and $runErrors -eq 0) { 'preflight_passed' } else { 'preflight_failed' })
+            $blocked = @($runs | Where-Object { $plans[$_.run_id].existing_outputs.state -eq 'unverified' } | ForEach-Object { $_.run_id })
+            $skipped = @($runs | Where-Object { $plans[$_.run_id].existing_outputs.state -eq 'previously_validated' } | ForEach-Object { $_.run_id })
+            $session.preflight.runs_to_skip_previously_validated = $skipped
+            $session.preflight.runs_blocked_existing_unverified_outputs = $blocked
+            if ($pfErr.Count -gt 0 -or $runErrors -gt 0) { $session.status = 'preflight_failed'; $exitCode = 2 }
+            elseif ($blocked.Count -gt 0) { $session.status = 'preflight_passed_runs_blocked'; $exitCode = 1 }
+            else { $session.status = 'preflight_passed'; $exitCode = 0 }
+            $session.preflight.status = $session.status
             Write-JsonFile ([System.IO.Path]::Combine($sessionDir, 'preflight_report.json')) $session.preflight
-            if ($session.status -eq 'preflight_passed') { $exitCode = 0 } else { $exitCode = 2 }
             return $exitCode
         }
         if ($pfErr.Count -gt 0 -or ($runErrors -gt 0 -and $onFailure -eq 'stop')) {
@@ -1639,6 +1806,8 @@ function Invoke-Main {
         Write-JsonFile $sessionMetaPath $session
         $stop = $false
         $results = @()
+        # blocked_existing_unverified_outputs is a failure; a skip of previously validated outputs is not.
+        $okStatuses = @('completed_validated', 'skipped_previously_validated')
         foreach ($r in $runs) {
             $plan = $plans[$r.run_id]
             if ($stop) {
@@ -1657,9 +1826,9 @@ function Invoke-Main {
             }
             $row = Invoke-CityCatRun $ctx $r $plan | Select-Object -Last 1
             $results += $row.run_status
-            if ($row.run_status -notin @('completed_validated', 'skipped_existing_outputs') -and $onFailure -eq 'stop') { $stop = $true }
+            if ($row.run_status -notin $okStatuses -and $onFailure -eq 'stop') { $stop = $true }
         }
-        $bad = @($results | Where-Object { $_ -notin @('completed_validated', 'skipped_existing_outputs') })
+        $bad = @($results | Where-Object { $_ -notin $okStatuses })
         $session.status = $(if ($bad.Count -eq 0) { 'completed' } else { 'completed_with_failures' })
         $exitCode = $(if ($bad.Count -eq 0) { 0 } else { 1 })
         $session.run_statuses = $results

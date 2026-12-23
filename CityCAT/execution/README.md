@@ -35,9 +35,12 @@ Then, wherever Python is available (BLADES or Linux after copying the logs):
 python analyse_citycat_performance.py session --session-dir <working_dir>/citycat_runner_logs/sessions/<session_id>
 ```
 
-Runner exit codes: `0` all requested runs validated (or skipped because their
-outputs already exist), `1` at least one run failed, was incomplete or was not
-run, `2` manifest, pre-flight or lock error (nothing launched), `3` interrupted.
+Runner exit codes: `0` all requested runs validated, or skipped because the
+run registry shows the same outputs were already validated
+(`skipped_previously_validated`); `1` at least one run failed, was
+incomplete, was not run or was blocked by existing unverified outputs (with
+`-ValidateOnly`: pre-flight passed but at least one run would be blocked);
+`2` manifest, pre-flight or lock error (nothing launched); `3` interrupted.
 
 ## BLADES acceptance procedure
 
@@ -70,11 +73,20 @@ before steps 1–4 pass.
      `citycat_runner_logs/mesh/current_mesh.json` lists the mesh files the
      **new** build actually writes. Only the legacy build's files are known
      (see [Mesh handling](#mesh-handling)).
-3. **Mesh-reuse equivalence.**
-   ```bash
-   python analyse_citycat_performance.py compare-outputs --dir-a R1C1_SurfaceMaps --dir-b R2C1_SurfaceMaps --out-csv reuse_vs_create.csv
-   python analyse_citycat_performance.py compare-outputs --dir-a R1C1_SurfaceMaps --dir-b R3C1_SurfaceMaps --out-csv nomesh_vs_create.csv
+3. **Mesh-reuse equivalence.** `EXP_RAIN_QC_01_NewBuild` runs 900 s with an
+   output every 300 s, so each run must have exactly 4 outputs (T0–T3) of
+   400 cells (20 × 20), plus the max-depth file. From the test folder:
+   ```powershell
+   python analyse_citycat_performance.py compare-outputs --dir-a R1C1_SurfaceMaps --dir-b R2C1_SurfaceMaps --runtime 900 --frequency 300 --expected-cells 400 --abs-tol 0 --neg-depth-tol 0 --out-csv reuse_vs_create.csv
+   python analyse_citycat_performance.py compare-outputs --dir-a R1C1_SurfaceMaps --dir-b R3C1_SurfaceMaps --runtime 900 --frequency 300 --expected-cells 400 --abs-tol 0 --neg-depth-tol 0 --out-csv nomesh_vs_create.csv
    ```
+   (with the script's full path if it is not in the current folder). Both
+   must print `RESULT: EQUAL` and exit 0. The CSV lists T0–T3 and
+   `max_depth` with 400 rows each and records the tolerances. Before
+   relying on `--neg-depth-tol 0`, confirm with the CityCAT developers
+   whether CityCAT can write slightly negative depths. If the result is
+   DIFFERENT only because of small differences, do not raise the tolerance
+   to make it pass: record the differences and decide explicitly.
    Compare the CityCAT logs of R1 and R2 as well. They show what `-rmesh`
    skips, which the timing analysis needs to label the mesh phase. Only if
    reuse is **EQUAL**, add the new build's SHA-256 to
@@ -153,7 +165,8 @@ four separate status fields:
 | `completed_outputs_incomplete` / `_invalid` | exit 0 but outputs missing / structurally wrong |
 | `completed_qc_failed` | exit 0, outputs complete, NaN/Inf found |
 | `failed_exit_code`, `timeout_killed`, `interrupted`, `runner_error`, `launch_failed` | as `execution_status` (outputs are still inventoried and validated) |
-| `skipped_existing_outputs` | RSL files for this rainfall/config already exist; nothing overwritten |
+| `skipped_previously_validated` | outputs exist and `run_registry.csv` shows them as `completed_validated` with the same executable, config and rainfall SHA-256 and unchanged output files; not a failure |
+| `blocked_existing_unverified_outputs` | any other existing output of this run (RSL or max-depth, either layout); not launched, files left untouched; **counts as a failure** |
 | `blocked_mesh_unavailable`, `blocked_mesh_incompatible`, `blocked_reuse_not_validated` | `-rmesh` refused |
 | `not_run_preflight_failed`, `not_run_stopped_after_failure` | not launched |
 
@@ -161,7 +174,8 @@ four separate status fields:
 
 ```
 <log_root>/
-  run_registry.csv                      every launched or skipped run, all sessions
+  run_registry.csv                      every launched or skipped run, all sessions, with executable/config/rainfall
+                                        SHA-256 and an output fingerprint (see "Existing outputs")
   mesh/current_mesh.json                active mesh record (+ archived records)
   stale_logs/                           pre-existing CityCat_Log.txt files moved aside
   sessions/<session_id>/
@@ -170,7 +184,7 @@ four separate status fields:
     events.log                          timestamped runner log
     simulation_summary.csv              one row per requested run
     resource_monitoring.csv             process samples (incremental)
-    output_inventory.csv                every output file: size, original last-write and creation times
+    output_inventory.csv                every output file: size, original last-write and creation times, origin
     rsl_validation.csv                  one row per expected output
     output_observations.csv             polling estimates of file appearance / last size change
     runs/<run_id>/run_metadata.json     written at launch (status running), updated at the end
@@ -209,6 +223,18 @@ adaptive internal steps between two outputs, and its log does not report them.
 | 5 | Estimated write / solver time | `write_duration_est_s`, `solver_and_overhead_est_s` | write = file last-write time − its log start; solver+overhead = interval − previous file's write estimate. Polling-based write estimates in `write_duration_poll_est_s` | estimates, provenance in `*_source` |
 | 6 | Final phase | `final_phase_s` | last `Started writing` → process exit (last RSL, max-depth CSV, teardown) | ±1 s |
 
+`timestep_timings.csv` has one row per **output**, not per numerical
+timestep, despite its name (kept for compatibility).
+
+Runner overhead is timed separately and is **not** part of `wall_clock_s`,
+which remains CityCAT launch to exit only:
+
+| Column (`simulation_summary.csv`, passed to `performance_summary.csv`) | Stopwatch around |
+|---|---|
+| `qc_duration_s` | output inventory and RSL/max-depth validation after exit |
+| `mesh_bookkeeping_s` | `-rmesh` compatibility check (hashing the mesh files) or mesh-record archiving before launch, plus the mesh-record update after exit; empty for `mesh_mode: none` |
+| `backup_duration_s` | the per-run backup; empty when backup is disabled |
+
 `decomposition_residual_s = end_to_end − (init + output phase + final)` checks
 consistency. CityCAT log times are local wall-clock time truncated to the
 second. Runner times are floored to the second before being combined with
@@ -216,6 +242,42 @@ them. Time-only log lines take the date of the previous dated line. A
 backwards step larger than 12 h is treated as a midnight rollover and
 flagged; smaller backwards steps are flagged as non-monotonic. A change of UTC
 offset during a run (DST) is flagged, not corrected.
+
+### Timing QC
+
+`timing_qc_status` is in `initialization_timings.csv`, `timestep_timings.csv`
+and `performance_summary.csv`. It is independent of `hydro_qc_status`: a
+hydrodynamically valid run can have unusable timings and vice versa.
+
+| Value | Meaning | Log-derived columns |
+|---|---|---|
+| `ok` | log present, belongs to this run, monotonic, no warnings | published |
+| `ok_with_warnings` | usable; see `flags` (missing events, inferred midnight rollover, estimates within the 1 s resolution, individual rows marked unreliable) | published |
+| `unreliable` | stale log suspected (log predates launch, or runner `citycat_log_status` stale/mismatch), non-monotonic times, entries of another rainfall/config, duplicate entries, UTC offset change during the run | **empty**; reasons in `flags` |
+| `unavailable` | no CityCAT log, or no timed lines in it | empty |
+| `not_applicable` | run not launched | – |
+
+* Log entries naming another rainfall/config are listed in `flags`
+  (`log_run_mismatch:<file>`) and excluded from every timing calculation.
+* In `timestep_timings.csv` a row is `unreliable` when its write or solver
+  estimate is negative beyond the 1 s clock resolution. Its estimates are
+  left empty and the run sums `sum_write_est_s` /
+  `sum_solver_and_overhead_est_s` are suppressed (flag
+  `estimate_sums_suppressed_unreliable_rows`). Negative values within 1 s are
+  kept and flagged.
+* Process metrics come from the runner and the OS, not from the CityCAT log,
+  and are kept whatever the `timing_qc_status`: `end_to_end_s`, CPU time,
+  peak memory and the overhead columns.
+* Every row has a `timing_provenance` column listing each populated timing
+  column with its class, e.g.
+  `end_to_end_s=exact_stopwatch;mesh_phase_s=log_measured_1s;sum_write_est_s=estimate_mtime_minus_log`.
+  Classes separate exact measurements (`exact_stopwatch`,
+  `exact_process_counter`, `exact_os_peak_counter`), log measurements
+  (`log_timestamp_1s`, `log_measured_1s`, `mixed_clock_pm1s`), estimates
+  (`estimate_mtime_minus_log`, `estimate_poll_upper_bound`) and lower bounds
+  (`lower_bound_stopwatch_until_termination` for killed or interrupted runs,
+  `lower_bound_last_sample`, `lower_bound_sampled`). All classes are defined
+  in `analysis_report.json` under `definitions.provenance_classes`.
 
 ## Mesh handling
 
@@ -250,10 +312,9 @@ never assumes file names:
   it, and it is released if the runner dies; the next session recovers it
   and records a warning. Pre-flight also refuses to start if a process from
   the same executable path is already running.
-* **No overwriting.** A run whose rainfall/config already has RSL files in
-  either layout is skipped (`skipped_existing_outputs`). Duplicate `run_id`s
-  or duplicate rainfall/config pairs in a manifest abort pre-flight. Run
-  folders are never reused.
+* **No overwriting, no false attribution** (see [Existing outputs](#existing-outputs)).
+  Duplicate `run_id`s or duplicate rainfall/config pairs in a manifest abort
+  pre-flight. Run folders are never reused.
 * **No stale logs.** A `CityCat_Log.txt` present before launch is moved to
   `stale_logs/`. After the run the log is moved, not copied, into the run
   folder and checked: a last-write time before launch gives
@@ -273,14 +334,105 @@ never assumes file names:
   already exist; it is never created. `.rsl` files and files above
   `max_file_mb` are never copied. A failed backup is recorded, not fatal.
 
+### Existing outputs
+
+An existing RSL file is not proof of a completed simulation. Before each run
+(and in `-ValidateOnly`) the runner lists every output file of the run in both
+layouts: all files in `R{r}C{c}_SurfaceMaps` and every `R{r}_C{c}_*` file
+(RSL, `R{r}_C{c}_max_depth.csv`, others) in the flat output directory.
+
+* No files: the run proceeds.
+* Files present and `run_registry.csv` has a `completed_validated` entry for
+  the same rainfall/config with the same executable, config and rainfall
+  SHA-256 **and** the same output fingerprint (SHA-256 over relative path,
+  size and last-write time of every output file):
+  `skipped_previously_validated`. Not a failure.
+* Anything else (no entry, a failed or incomplete earlier run, outputs copied
+  in by hand, files changed or added since validation, another executable,
+  config or rainfall): `blocked_existing_unverified_outputs`. Not launched,
+  counts as a failure for the exit code, and `message` says why. To rerun,
+  move the outputs aside yourself.
+
+Existing outputs are never overwritten, deleted or moved by the runner.
+`-ValidateOnly` lists both cases in `preflight_report.json`
+(`existing_outputs` per run, `runs_to_skip_previously_validated`,
+`runs_blocked_existing_unverified_outputs`) and exits 1 if any run would be
+blocked.
+
+As a second guard, the output files of the run are snapshotted (name, size,
+last-write time) immediately before launch. Files that appeared after the
+existence check block the launch. After the run, `output_inventory.csv`
+reports each file's `origin` (`created_during_run`, `pre_existing_modified`,
+`pre_existing_unchanged`); an unchanged pre-existing RSL is never counted as a
+valid output of the run. Because a non-empty snapshot already blocks the
+launch, the two `pre_existing_*` values are a safety net and are not reached
+in normal operation.
+
+A `run_registry.csv` written by runner 1.0.0 (without the hash and
+fingerprint columns) is refused at pre-flight. Move it aside; its entries are
+not trusted for skipping.
+
 ## Performance analysis
 
 ```bash
 python analyse_citycat_performance.py session --session-dir <session_dir> [--out-dir <dir>]
 python analyse_citycat_performance.py log --log CityCat_Log.txt --runtime 7200 --frequency 300 \
     [--rsl-dir R1C1_SurfaceMaps] [--launch-local 2026-07-21T19:06:16] [--end-local ...] --out-dir out
-python analyse_citycat_performance.py compare-outputs --dir-a A --dir-b B [--abs-tol 0] [--out-csv diff.csv]
+python analyse_citycat_performance.py compare-outputs --dir-a A --dir-b B --runtime 900 --frequency 300 \
+    [--expected-cells 400] [--abs-tol 0] [--abs-tol-depth X] [--abs-tol-velocity Y] [--neg-depth-tol 0] \
+    [--prefix-a R1_C1] [--prefix-b R2_C1] [--out-csv diff.csv]
 ```
+
+`log` mode accepts `--rainfall-id` / `--config-id`; otherwise the run is
+taken from the first output file named in the log.
+
+### Output comparison (`compare-outputs`)
+
+Used for the mesh-reuse equivalence test. It prints `RESULT: EQUAL` (exit 0)
+only if **all** of the following hold in both directories:
+
+* The expected outputs are known: `--runtime` and `--frequency`, or
+  `--expected-outputs N` with `--frequency`. Without them it prints
+  `RESULT: NOT_VERIFIED` and exits 2. Contradictory options are an error.
+* Every expected index T0…T(N−1) is present exactly once. No missing,
+  duplicate or unexpected index; a file missing in both directories is still
+  DIFFERENT.
+* Each header is `XCen YCen Depth Vx Vy T_<s>_sec` with the expected
+  simulation time (±1e-3 s), and the file-name minutes agree with it to the
+  precision printed.
+* Each file has at least one data row, all files (all indices, both
+  directories) have the same row count, and with `--expected-cells N`
+  exactly N.
+* Every data row has exactly 5 fields, each a finite decimal number. `nan`,
+  `inf`, `infinity`, `1.#IND`, `1.#QNAN`, `1.#INF`, `-nan(ind)` and `∞` are
+  recognised case-insensitively as non-finite, and overflow such as `1e400` is
+  non-finite. Anything else that is not a plain decimal (`abc`, `1_0`, `0x1`)
+  is malformed. Malformed rows never raise an exception: they make the file
+  DIFFERENT with a reason.
+* Coordinates are identical row by row between A and B, and unique within
+  each file.
+* Depth ≥ −`--neg-depth-tol` (default 0). **The value must be confirmed with
+  the CityCAT developers.**
+* Max absolute differences ≤ tolerance: `--abs-tol` (default 0, i.e. exactly
+  equal printed values) for depth and velocities, overridable by
+  `--abs-tol-depth` and `--abs-tol-velocity`.
+* `R{r}_C{c}_max_depth.csv`: if present in either directory it must be
+  present in both, with the same header (`XCen,YCen,Depth`), 3 finite fields
+  per row, the same coordinates, depths ≥ −tol, and depth differences within
+  `--abs-tol-depth`.
+* Each directory holds the outputs of one run only, or `--prefix-a/-b`
+  selects one.
+
+`--out-csv` writes one row per output (`kind=rsl`), one for the max-depth
+file and a final `kind=result` row. Each row has status, reasons, row
+counts, malformed/non-finite/negative-depth/duplicate-coordinate **row**
+counts per side, coordinate mismatches, max absolute differences (empty when
+no row could be compared) and the tolerances used. Two equally incomplete or
+equally invalid simulations are never EQUAL.
+
+Duplicate-coordinate detection keeps a set of 64-bit hashes per file: about
+50–70 bytes per cell, roughly 2 GB for one Boulder file. A hash collision
+can only produce a false "duplicate", never hide one.
 
 `log` mode analyses historical logs (e.g. the Stockbridge Phase 2/3 runs). With
 `--rsl-dir`, write estimates come from the files' modification times. The
@@ -289,12 +441,13 @@ legacy batch files kept only the last run's log, because CityCAT overwrites
 
 ## Testing
 
-Executed on 2026-12-19, Ubuntu, conda `catchgeo` (Python 3.12.16), pwsh 7.7.1 (snap):
+Executed on 2026-12-19 (Round 1 corrections re-run on 2026-12-22), Ubuntu, conda `catchgeo` (Python 3.12.16), pwsh 7.7.1 (snap):
 
 | Test | Where | Result |
 |---|---|---|
-| `test_analyse_citycat_performance.py` (20 tests: phases, midnight rollover with full and time-only dates, incomplete runs, missing entries, invalid timestamps, non-monotonic and duplicate entries, 60/90 s frequencies, stale and mismatched logs, unrecognised events, write/solver estimates, schema, session reconciliation, output comparison) | Linux | 20/20 pass |
-| `test_run_citycat_batch.py` (34 tests, mock CityCAT: create/reuse, variable frequency, flat/legacy, quick/full, validate-only, backup, exit codes, missing/empty/invalid/NaN outputs, crash, timeout, launch failure, duplicate IDs, missing inputs, executable hash, no-overwrite, stale log, mesh reuse gating and incompatibility, explicit mesh files, concurrent runner, SIGINT, SIGKILL and stale-lock recovery, CSV schema) | Linux, **pwsh 7.7.1** | 34/34 pass |
+| `test_analyse_citycat_performance.py` (50 tests: phases, midnight rollover with full and time-only dates, incomplete runs, missing entries, invalid timestamps, non-monotonic and duplicate entries, 60/90 s frequencies, stale and mismatched logs, unrecognised events, write/solver estimates, schema, session reconciliation; Round 1: output comparison incl. header-only, NaN/negative depth, truncated, duplicate/unexpected indices, malformed rows, overflow, Windows non-finite tokens, max-depth, tolerances, 400-cell case; timing QC incl. exclusion of other-run entries, stale/non-monotonic/UTC-offset/missing log, negative estimates, provenance) | Linux | 50/50 pass |
+| `test_run_citycat_batch.py` (44 tests, mock CityCAT: create/reuse, variable frequency, flat/legacy, quick/full, validate-only, backup, exit codes, missing/empty/invalid/NaN outputs, crash, timeout, launch failure, duplicate IDs, missing inputs, executable hash, no-overwrite, stale log, mesh reuse gating and incompatibility, explicit mesh files, concurrent runner, SIGINT, SIGKILL and stale-lock recovery, CSV schema; Round 1: existing unverified/previously validated outputs, changed outputs or config after validation, failed-run leftovers, pre-existing max-depth file, `-ValidateOnly` skip/block report, old registry schema, overhead columns) | Linux, **pwsh 7.7.1** | 44/44 pass |
+| `compare-outputs` and `log` on real CityCAT outputs of the 400-cell infiltration box (`03_experiments/CityCAT_Box_exp/citycat_infiltration_test`, 7200 s / 60 s, 121 outputs; read only) | Linux | self-comparison EQUAL (121 × 400 + max-depth); C1 vs C2 DIFFERENT; `--expected-cells 399` DIFFERENT; log `timing_qc_status = ok` |
 | PSScriptAnalyzer 1.25.0 `PSUseCompatibleSyntax` (5.1), `PSUseCompatibleCommands` / `PSUseCompatibleTypes` (profile `win-48_x64_10.0.17763.0_5.1…framework`) | Linux, static | no findings (the rules were confirmed to flag `??`, `-AsHashtable` and `Path.GetRelativePath`) |
 | `-ValidateOnly` with the example manifest on a copy of `EXP_RAIN_QC_01_NewBuild` (real new-build exe, SHA-256 matched) | Linux | pre-flight passed, 3 × 4 expected outputs |
 | `-ValidateOnly` on `BLD_SMK01_GlobalFriction` (1.1 GB DEM hashed; SHA-256 matches `SHA256SUMS.txt`) | Linux | pre-flight passed, 2 expected outputs, folder unchanged |
@@ -352,9 +505,20 @@ $env:CITYCAT_TEST_PWSH="powershell.exe"; python -m unittest discover -s CityCAT\
 * `full` validation reads every RSL byte in PowerShell. For Boulder
   (≈30 M rows, ≈1.3 GB per file, 39 files) expect minutes; `quick` checks only
   header, first and last row and cannot detect NaN in interior rows.
-* Field counts are checked on the first and last data rows only. Interior
-  malformed rows are caught only through row-count differences between
-  timesteps or non-finite tokens.
+* The **runner's** RSL validation checks field counts on the first and last
+  data rows only; interior malformed rows are caught only through row-count
+  differences between timesteps or non-finite tokens. The **comparator**
+  checks every row.
+* `compare-outputs` is pure Python and reads both directories row by row,
+  which is fast for the 400-cell box (121 outputs in 0.2 s) but would take
+  hours for Boulder and needs about 2 GB per file pair for the duplicate
+  check.
+* `--neg-depth-tol 0` and `--abs-tol 0` are defaults, not CityCAT-confirmed
+  values.
+* The per-run backup runs before that run's summary row is appended, so that
+  `backup_duration_s` can be recorded. The run's metadata is in the per-run
+  backup; its summary row reaches the backup at the next run's or the
+  session-end backup.
 * The rainfall check assumes the single-zone text format used in all project
   files. How CityCAT is told to use optional spatial inputs (e.g.
   `FrictionCoeffs.txt`) is not established here; the runner only verifies

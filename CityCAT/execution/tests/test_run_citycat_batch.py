@@ -440,6 +440,8 @@ class TestSafeguards(RunnerTestCase):
         self.assertIn("does not match expected_executable_sha256", p.stdout)
 
     def test_existing_outputs_never_overwritten(self):
+        # v01 status 'skipped_existing_outputs' is replaced (EX-CR06) by
+        # 'skipped_previously_validated', granted only via the run registry.
         wd = make_workdir(self.root, rainfalls=(1,))
         m = write_manifest(wd, [{"rainfall_id": 1, "config_id": 1, "mesh_mode": "none"}])
         self.assertRun(run_runner(m), 0)
@@ -448,7 +450,7 @@ class TestSafeguards(RunnerTestCase):
         time.sleep(1.1)
         self.assertRun(run_runner(m), 0)
         s = summary(sessions(wd)[-1])["R1C1"]
-        self.assertEqual(s["run_status"], "skipped_existing_outputs")
+        self.assertEqual(s["run_status"], "skipped_previously_validated")
         self.assertEqual((f.stat().st_mtime_ns, f.read_bytes()), before)
 
     def test_stale_log_is_quarantined_not_attributed(self):
@@ -633,6 +635,164 @@ class TestSafeguards(RunnerTestCase):
         self.assertRun(run_runner(m2), 0)
         smeta = json.loads((sessions(wd)[-1] / "session_metadata.json").read_text())
         self.assertTrue(any("stale lock" in w for w in smeta["preflight"]["warnings"]))
+
+
+def tree_state(d: Path) -> dict:
+    """name -> (size, mtime_ns, bytes) of every file below d."""
+    return {str(p.relative_to(d)): (p.stat().st_size, p.stat().st_mtime_ns, p.read_bytes())
+            for p in sorted(d.rglob("*")) if p.is_file()}
+
+
+class TestExistingOutputs(RunnerTestCase):
+    """EX-CR06: an existing output file is not proof of a completed simulation."""
+
+    def one_run(self, wd: Path, **over) -> Path:
+        return write_manifest(wd, [{"rainfall_id": 1, "config_id": 1, "mesh_mode": "none"}], **over)
+
+    def test_existing_incomplete_outputs_blocked_and_untouched(self):
+        wd = make_workdir(self.root, rainfalls=(1,))
+        out = wd / "R1C1_SurfaceMaps"
+        out.mkdir()
+        (out / "R1_C1_T0_0min.rsl").write_text("XCen YCen Depth Vx Vy T_0.000_sec\r\n")
+        (out / "R1_C1_T1_5min.rsl").write_text("XCen YCen Depth Vx Vy T_300.000_sec\r\n1 2 0.1 0 0\r\n")
+        before = tree_state(out)
+        p = run_runner(self.one_run(wd))
+        self.assertRun(p, 1)
+        sd = sessions(wd)[-1]
+        s = summary(sd)["R1C1"]
+        self.assertEqual(s["run_status"], "blocked_existing_unverified_outputs")
+        self.assertEqual(s["execution_status"], "not_launched")
+        self.assertIn("2 existing output file(s) (2 RSL, 0 max-depth)", s["message"])
+        self.assertEqual(tree_state(out), before)
+        self.assertFalse((wd / "CityCat_Log.txt").exists(), "CityCAT must not have been launched")
+        self.assertEqual(json.loads((sd / "session_metadata.json").read_text())["status"], "completed_with_failures")
+
+    def test_previously_validated_outputs_skipped(self):
+        wd = make_workdir(self.root, rainfalls=(1,))
+        m = self.one_run(wd)
+        self.assertRun(run_runner(m), 0)
+        reg = read_csv(wd / "citycat_runner_logs" / "run_registry.csv")[0]
+        self.assertEqual(reg["run_status"], "completed_validated")
+        self.assertEqual(len(reg["executable_sha256"]), 64)
+        self.assertEqual(len(reg["output_fingerprint"]), 64)
+        self.assertEqual(reg["output_file_count"], "5")
+        before = tree_state(wd / "R1C1_SurfaceMaps")
+        self.assertRun(run_runner(m), 0)
+        s = summary(sessions(wd)[-1])["R1C1"]
+        self.assertEqual(s["run_status"], "skipped_previously_validated")
+        self.assertIn("validated in session", s["message"])
+        self.assertEqual(tree_state(wd / "R1C1_SurfaceMaps"), before)
+
+    def test_validated_outputs_changed_afterwards_are_blocked(self):
+        wd = make_workdir(self.root, rainfalls=(1,))
+        m = self.one_run(wd)
+        self.assertRun(run_runner(m), 0)
+        with open(wd / "R1C1_SurfaceMaps" / "R1_C1_T3_15min.rsl", "a", newline="") as fh:
+            fh.write("1 2 0.1 0 0\r\n")
+        self.assertRun(run_runner(m), 1)
+        s = summary(sessions(wd)[-1])["R1C1"]
+        self.assertEqual(s["run_status"], "blocked_existing_unverified_outputs")
+        self.assertIn("output files changed since validation", s["message"])
+
+    def test_validated_outputs_with_changed_config_are_blocked(self):
+        wd = make_workdir(self.root, rainfalls=(1,))
+        m = self.one_run(wd)
+        self.assertRun(run_runner(m), 0)
+        cfg = wd / "CityCat_Config_1.txt"
+        cfg.write_text(cfg.read_text().replace(">0.001</InitialDt>", ">0.002</InitialDt>"))
+        self.assertRun(run_runner(m), 1)
+        s = summary(sessions(wd)[-1])["R1C1"]
+        self.assertEqual(s["run_status"], "blocked_existing_unverified_outputs")
+        self.assertIn("config SHA-256 differs", s["message"])
+
+    def test_failed_run_outputs_block_rerun(self):
+        wd = make_workdir(self.root, rainfalls=(1,))
+        m = write_manifest(wd, [{"rainfall_id": 1, "config_id": 1, "mesh_mode": "none"}], {"default": {"exit_code": 3, "outputs_to_write": 2}})
+        self.assertRun(run_runner(m), 1)
+        self.assertRun(run_runner(m), 1)
+        s = summary(sessions(wd)[-1])["R1C1"]
+        self.assertEqual(s["run_status"], "blocked_existing_unverified_outputs")
+        self.assertIn("no completed_validated entry", s["message"])
+
+    def test_preexisting_max_depth_file_detected(self):
+        wd = make_workdir(self.root, rainfalls=(1,))
+        md = wd / "R1_C1_max_depth.csv"
+        md.write_text("XCen,YCen,Depth\r\n1,2,0.1\r\n")
+        before = tree_state(wd)[md.name]
+        m = self.one_run(wd)
+        p = run_runner(m, "-ValidateOnly")
+        self.assertRun(p, 1)
+        rep = json.loads((sessions(wd)[-1] / "preflight_report.json").read_text())
+        ex = rep["runs"][0]["existing_outputs"]
+        self.assertEqual((ex["state"], ex["max_depth_files"], ex["rsl_files"]), ("unverified", 1, 0))
+        self.assertEqual(rep["status"], "preflight_passed_runs_blocked")
+        self.assertRun(run_runner(m), 1)
+        self.assertEqual(summary(sessions(wd)[-1])["R1C1"]["run_status"], "blocked_existing_unverified_outputs")
+        self.assertEqual(tree_state(wd)[md.name], before)
+
+    def test_validate_only_reports_skip_and_block(self):
+        wd = make_workdir(self.root, rainfalls=(1, 2))
+        self.assertRun(run_runner(self.one_run(wd)), 0)
+        (wd / "R2C1_SurfaceMaps").mkdir()
+        (wd / "R2C1_SurfaceMaps" / "R2_C1_T0_0min.rsl").write_text("XCen YCen Depth Vx Vy T_0.000_sec\r\n")
+        m = write_manifest(wd, [{"rainfall_id": 1, "config_id": 1, "mesh_mode": "none"},
+                                {"rainfall_id": 2, "config_id": 1, "mesh_mode": "none"}])
+        p = run_runner(m, "-ValidateOnly")
+        self.assertRun(p, 1)
+        self.assertIn("will be skipped (skipped_previously_validated)", p.stdout)
+        self.assertIn("will be BLOCKED (blocked_existing_unverified_outputs)", p.stdout)
+        rep = json.loads((sessions(wd)[-1] / "preflight_report.json").read_text())
+        self.assertEqual(rep["runs_to_skip_previously_validated"], ["R1C1"])
+        self.assertEqual(rep["runs_blocked_existing_unverified_outputs"], ["R2C1"])
+        self.assertEqual([r["existing_outputs"]["state"] for r in rep["runs"]], ["previously_validated", "unverified"])
+
+    def test_old_registry_schema_rejected_in_preflight(self):
+        wd = make_workdir(self.root, rainfalls=(1,))
+        logs = wd / "citycat_runner_logs"
+        logs.mkdir()
+        (logs / "run_registry.csv").write_text("recorded_utc,session_id,experiment_id,run_id,rainfall_id,config_id,run_status,output_directory\r\n")
+        p = run_runner(self.one_run(wd))
+        self.assertRun(p, 2)
+        self.assertIn("run_registry.csv has a different column layout", p.stdout)
+
+
+class TestRunnerOverhead(RunnerTestCase):
+    """EX-CR05: runner overhead timed separately from the CityCAT process."""
+
+    def test_overhead_columns_and_passthrough(self):
+        wd = make_workdir(self.root, rainfalls=(1, 2, 3))
+        dest = self.root / "backup"
+        dest.mkdir()
+        m = write_manifest(wd, [
+            {"rainfall_id": 1, "config_id": 1, "mesh_mode": "create"},
+            {"rainfall_id": 2, "config_id": 1, "mesh_mode": "reuse"},
+            {"rainfall_id": 3, "config_id": 1, "mesh_mode": "none"},
+        ], backup={"enabled": True, "destination": str(dest)})
+        self.assertRun(run_runner(m), 0)
+        sd = sessions(wd)[-1]
+        s = summary(sd)
+        for rid in s:
+            self.assertGreater(float(s[rid]["qc_duration_s"]), 0, rid)
+            self.assertGreater(float(s[rid]["backup_duration_s"]), 0, rid)
+            self.assertIn("launch to process exit", s[rid]["wall_clock_source"])
+        self.assertGreater(float(s["R1C1"]["mesh_bookkeeping_s"]), 0)
+        self.assertGreater(float(s["R2C1"]["mesh_bookkeeping_s"]), 0)
+        self.assertEqual(s["R3C1"]["mesh_bookkeeping_s"], "")
+        inv = read_csv(sd / "output_inventory.csv")
+        self.assertEqual({r["origin"] for r in inv}, {"created_during_run"})
+        acp.analyse_session(sd)
+        perf = {r["run_id"]: r for r in read_csv(sd / "analysis" / "performance_summary.csv")}
+        self.assertEqual(perf["R1C1"]["qc_duration_s"], f"{float(s['R1C1']['qc_duration_s']):.3f}".rstrip("0").rstrip("."))
+        self.assertEqual(perf["R1C1"]["timing_qc_status"], "ok")
+        self.assertIn("qc_duration_s=exact_stopwatch", perf["R1C1"]["timing_provenance"])
+
+    def test_blocked_run_without_backup_has_no_overhead_values(self):
+        wd = make_workdir(self.root, rainfalls=(1,))
+        (wd / "R1_C1_T0_0min.rsl").write_text("XCen YCen Depth Vx Vy T_0.000_sec\r\n")
+        m = write_manifest(wd, [{"rainfall_id": 1, "config_id": 1, "mesh_mode": "none"}])
+        self.assertRun(run_runner(m), 1)
+        s = summary(sessions(wd)[-1])["R1C1"]
+        self.assertEqual((s["qc_duration_s"], s["backup_duration_s"], s["wall_clock_s"]), ("", "", ""))
 
 
 class TestSchemaConsistency(RunnerTestCase):

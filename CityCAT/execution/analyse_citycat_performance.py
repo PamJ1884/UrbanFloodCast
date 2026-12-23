@@ -40,7 +40,8 @@ Usage::
     python analyse_citycat_performance.py session --session-dir <dir> [--out-dir <dir>]
     python analyse_citycat_performance.py log --log CityCat_Log.txt --runtime 7200 --frequency 300 \
         [--launch-local 2026-12-19T14:19:30] [--end-local ...] [--out-dir <dir>]
-    python analyse_citycat_performance.py compare-outputs --dir-a A --dir-b B [--abs-tol 0]
+    python analyse_citycat_performance.py compare-outputs --dir-a A --dir-b B --runtime 900 --frequency 300 \
+        [--expected-cells 400] [--abs-tol 0] [--neg-depth-tol 0] [--out-csv diff.csv]
 """
 
 from __future__ import annotations
@@ -71,30 +72,28 @@ INIT_COLUMNS = [
     "green_area_location_s", "raster_finalisation_s",
     "mesh_phase_label", "mesh_phase_s", "solution_setup_s", "pre_first_output_s",
     "initialization_total_s", "initialization_from_log_only_s",
-    "log_resolution_s", "missing_events", "unrecognised_timed_events", "flags", "provenance",
+    "log_resolution_s", "missing_events", "unrecognised_timed_events", "timing_qc_status", "flags", "provenance",
+    "timing_provenance",
 ]
 TIMESTEP_COLUMNS = [
     "session_id", "run_id", "output_index", "sim_time_s", "file_name", "status",
     "log_write_start_local", "output_interval_wallclock_s", "sim_seconds_per_wall_second",
     "file_mtime_local", "write_duration_est_s", "write_duration_est_source",
     "poll_last_size_change_local", "write_duration_poll_est_s",
-    "solver_and_overhead_est_s", "solver_est_source", "flags",
+    "solver_and_overhead_est_s", "solver_est_source", "timing_qc_status", "flags", "timing_provenance",
 ]
 PERF_COLUMNS = [
     "session_id", "run_id", "rainfall_id", "config_id", "mesh_mode", "run_status",
-    "execution_status", "output_status", "hydro_qc_status", "exit_code",
+    "execution_status", "output_status", "hydro_qc_status", "timing_qc_status", "exit_code",
     "end_to_end_s", "end_to_end_source", "log_span_s",
     "initialization_total_s", "mesh_phase_label", "mesh_phase_s", "output_phase_s", "final_phase_s",
     "decomposition_residual_s", "sum_write_est_s", "sum_solver_and_overhead_est_s",
     "expected_outputs", "logged_outputs", "valid_outputs", "simulation_runtime_s",
     "sim_seconds_per_wall_second_overall",
-    "cpu_total_s", "mean_cpu_cores_used", "peak_working_set_gib", "peak_working_set_source",
+    "cpu_total_s", "cpu_time_source", "mean_cpu_cores_used", "peak_working_set_gib", "peak_working_set_source",
     "peak_private_gib", "min_system_free_ram_gib", "n_resource_samples",
-    "flags",
-]
-COMPARE_COLUMNS = [
-    "output_index", "file_a", "file_b", "status", "rows_a", "rows_b", "header_time_a", "header_time_b",
-    "coordinate_mismatches", "max_abs_diff_depth", "max_abs_diff_vx", "max_abs_diff_vy", "nonfinite_rows",
+    "qc_duration_s", "mesh_bookkeeping_s", "backup_duration_s",
+    "flags", "timing_provenance",
 ]
 
 # ---------------------------------------------------------------------------
@@ -347,15 +346,74 @@ def floor_second(dt: datetime | None) -> datetime | None:
     return dt.replace(microsecond=0) if dt is not None else None
 
 
+# Provenance classes (see DEFINITIONS["provenance_classes"]).
+INIT_PROVENANCE = {
+    **{c: "log_timestamp_1s" for c in ("t_generating_raster", "t_raster_generated", "t_create_simulation_solution",
+                                        "t_simulation_solution_created", "t_first_output_write_start")},
+    **{c: "log_measured_1s" for c in ("remove_excess_cells_s", "building_cell_removal_s", "green_area_location_s",
+                                       "raster_finalisation_s", "mesh_phase_s", "solution_setup_s",
+                                       "pre_first_output_s", "initialization_from_log_only_s")},
+    "input_reading_s": "mixed_clock_pm1s", "initialization_total_s": "mixed_clock_pm1s",
+}
+INIT_LOG_DERIVED = list(INIT_PROVENANCE)
+TIMESTEP_PROVENANCE = {
+    "log_write_start_local": "log_timestamp_1s", "output_interval_wallclock_s": "log_measured_1s",
+    "sim_seconds_per_wall_second": "derived_from_log_measured_1s", "file_mtime_local": "filesystem_timestamp",
+    "write_duration_est_s": "estimate_mtime_minus_log", "poll_last_size_change_local": "poll_observation",
+    "write_duration_poll_est_s": "estimate_poll_upper_bound", "solver_and_overhead_est_s": "estimate_mtime_minus_log",
+}
+TIMESTEP_LOG_DERIVED = ["log_write_start_local", "output_interval_wallclock_s", "sim_seconds_per_wall_second",
+                        "write_duration_est_s", "write_duration_poll_est_s", "solver_and_overhead_est_s",
+                        "write_duration_est_source", "solver_est_source"]
+TIMESTEP_ESTIMATES = ["write_duration_est_s", "write_duration_poll_est_s", "solver_and_overhead_est_s",
+                      "write_duration_est_source", "solver_est_source"]
+PERF_PROVENANCE = {
+    "end_to_end_s": "exact_stopwatch", "log_span_s": "log_measured_1s", "initialization_total_s": "mixed_clock_pm1s",
+    "mesh_phase_s": "log_measured_1s", "output_phase_s": "log_measured_1s", "final_phase_s": "mixed_clock_pm1s",
+    "decomposition_residual_s": "derived_mixed_clock", "sum_write_est_s": "estimate_mtime_minus_log",
+    "sum_solver_and_overhead_est_s": "estimate_mtime_minus_log",
+    "sim_seconds_per_wall_second_overall": "derived_from_exact_stopwatch",
+    "cpu_total_s": "exact_process_counter", "mean_cpu_cores_used": "derived_from_exact_stopwatch",
+    "peak_working_set_gib": "exact_os_peak_counter", "peak_private_gib": "exact_os_peak_counter",
+    "min_system_free_ram_gib": "sampled_lower_bound",
+    "qc_duration_s": "exact_stopwatch", "mesh_bookkeeping_s": "exact_stopwatch", "backup_duration_s": "exact_stopwatch",
+}
+PERF_LOG_DERIVED = ["log_span_s", "initialization_total_s", "mesh_phase_s", "output_phase_s", "final_phase_s",
+                    "decomposition_residual_s", "sum_write_est_s", "sum_solver_and_overhead_est_s"]
+# Flags that make every log-derived timing of a run untrustworthy.
+UNRELIABLE_FLAG_PREFIXES = ("non_monotonic", "log_run_mismatch", "duplicate_output_entry", "duplicate_output_index",
+                            "log_predates_launch", "utc_offset_changed", "runner_citycat_log_status")
+RUNNER_UNRELIABLE_LOG_STATUS = ("stale_suspected_mtime_before_launch", "mismatch_other_run_files")
+
+
+def provenance_label(row: dict, mapping: dict[str, str], overrides: dict[str, str] | None = None) -> str:
+    """'column=class;...' for every populated timing column of a row."""
+    overrides = overrides or {}
+    parts = [f"{c}={overrides.get(c, cls)}" for c, cls in mapping.items() if row.get(c) not in (None, "", [])]
+    return ";".join(parts)
+
+
+def timing_status(unreliable: list[str], warnings: list[str], available: bool) -> str:
+    if not available:
+        return "unavailable"
+    if unreliable:
+        return "unreliable"
+    return "ok_with_warnings" if warnings else "ok"
+
+
 def analyse_run(ctx: RunContext, log_text: str | None) -> tuple[dict, list[dict], dict]:
     flags = list(ctx.flags)
     launch_s = floor_second(ctx.launch_local)
     end_s = floor_second(ctx.end_local)
     parsed = parse_log(log_text, ctx.launch_local) if log_text is not None else None
+    sm = ctx.summary
     if parsed is None:
         flags.append("citycat_log_missing")
     else:
         flags.extend(parsed.flags)
+    runner_log_status = sm.get("citycat_log_status") or ""
+    if runner_log_status in RUNNER_UNRELIABLE_LOG_STATUS:
+        flags.append(f"runner_citycat_log_status:{runner_log_status}")
 
     def t(kind: str) -> datetime | None:
         if parsed is None:
@@ -363,29 +421,40 @@ def analyse_run(ctx: RunContext, log_text: str | None) -> tuple[dict, list[dict]
         e = parsed.first(kind)
         return e.dt if e else None
 
+    # Output events of another rainfall/config are listed in flags and
+    # excluded from every timing calculation.
     outputs_by_index: dict[int, LogEvent] = {}
+    excluded: set[int] = set()
     if parsed:
         for e in parsed.outputs():
             m = RSL_NAME.match(e.file or "")
             if not m:
                 flags.append(f"unparsed_output_name:{e.file}")
+                excluded.add(e.line_no)
                 continue
-            if ctx.rainfall_id is not None and (int(m["r"]) != ctx.rainfall_id or int(m["c"]) != ctx.config_id):
+            if ctx.rainfall_id is not None and (int(m["r"]) != ctx.rainfall_id or
+                                                (ctx.config_id is not None and int(m["c"]) != ctx.config_id)):
                 flags.append(f"log_run_mismatch:{e.file}")
+                excluded.add(e.line_no)
+                continue
             k = int(m["k"])
-            if k not in outputs_by_index:
-                outputs_by_index[k] = e
+            if k in outputs_by_index:
+                if outputs_by_index[k].file != e.file:
+                    flags.append(f"duplicate_output_index:{k}")
+                continue
+            outputs_by_index[k] = e
 
     t0 = outputs_by_index.get(0).dt if 0 in outputs_by_index else None
-    first_log = None
+    first_log = last_log = None
     if parsed:
-        timed = [e.dt for e in parsed.events if e.dt is not None]
+        timed = [e.dt for e in parsed.events if e.dt is not None and e.line_no not in excluded]
         first_log = min(timed) if timed else None
         last_log = max(timed) if timed else None
-    else:
-        last_log = None
     if launch_s and first_log and first_log < launch_s - timedelta(seconds=LOG_RESOLUTION_S):
         flags.append("log_predates_launch_possible_stale_log")
+    log_available = first_log is not None
+    if parsed is not None and not log_available:
+        flags.append("citycat_log_has_no_timed_events")
 
     # ---------------- initialization ----------------
     missing = [k for k in INIT_EVENT_ORDER if t(k) is None] if parsed else list(INIT_EVENT_ORDER)
@@ -428,15 +497,19 @@ def analyse_run(ctx: RunContext, log_text: str | None) -> tuple[dict, list[dict]
     sum_write = 0.0
     sum_solver = 0.0
     n_solver = 0
+    unreliable_rows: list[int] = []
     prev_dt: datetime | None = None
     prev_k: int | None = None
     for k, sim_t in expected:
         e = outputs_by_index.get(k)
         rflags: list[str] = []
+        row_unreliable: list[str] = []
         row = {"session_id": ctx.session_id, "run_id": ctx.run_id, "output_index": k, "sim_time_s": sim_t}
+        mt_name = e.file if e is not None else None
         if e is None:
             row["status"] = "not_in_log"
             row["file_name"] = ""
+            row["_rflags"], row["_unreliable"] = rflags, row_unreliable
             rows.append(row)
             prev_dt = None
             prev_k = None
@@ -445,6 +518,19 @@ def analyse_run(ctx: RunContext, log_text: str | None) -> tuple[dict, list[dict]
         row["status"] = "logged"
         row["log_write_start_local"] = e.dt
         rflags.extend(e.flags)
+        if "non_monotonic" in e.flags:
+            row_unreliable.append("non_monotonic")
+        mt = ctx.mtimes.get(mt_name or "")
+        w = None
+        if mt is not None:
+            row["file_mtime_local"] = mt
+            if e.dt is not None:
+                w = secs(e.dt, mt)
+                row["write_duration_est_s"] = w
+                row["write_duration_est_source"] = "estimate: filesystem last-write time minus log write-start (1 s log resolution)"
+                if w is not None and w < -LOG_RESOLUTION_S:
+                    rflags.append("mtime_before_log_start_beyond_clock_resolution")
+                    row_unreliable.append("negative_write_estimate")
         if e.dt is not None and prev_dt is not None and prev_k == k - 1:
             interval = secs(prev_dt, e.dt)
             row["output_interval_wallclock_s"] = interval
@@ -453,31 +539,29 @@ def analyse_run(ctx: RunContext, log_text: str | None) -> tuple[dict, list[dict]
             if prev_k in write_est and interval is not None:
                 est = interval - write_est[prev_k]
                 row["solver_and_overhead_est_s"] = est
-                row["solver_est_source"] = "output interval minus estimated write time of previous file"
-                if est < 0:
+                row["solver_est_source"] = "estimate: output interval minus estimated write time of previous file"
+                if est < -LOG_RESOLUTION_S:
+                    rflags.append("negative_solver_estimate_beyond_clock_resolution")
+                    row_unreliable.append("negative_solver_estimate")
+                elif est < 0:
                     rflags.append("negative_estimate_within_clock_resolution")
-                sum_solver += est
-                n_solver += 1
             elif interval is not None:
                 row["solver_est_source"] = "unavailable: no write-time estimate for previous file"
-        mt = ctx.mtimes.get(e.file or "")
-        if mt is not None:
-            row["file_mtime_local"] = mt
-            if e.dt is not None:
-                w = secs(e.dt, mt)
-                row["write_duration_est_s"] = w
-                row["write_duration_est_source"] = "estimate: filesystem last-write time minus log write-start (1 s log resolution)"
-                if w is not None and w < -LOG_RESOLUTION_S:
-                    rflags.append("mtime_before_log_start")
-                if w is not None:
-                    write_est[k] = max(w, 0.0)
-                    sum_write += max(w, 0.0)
-        pl = ctx.poll_last_change.get(e.file or "")
+        if row_unreliable:
+            unreliable_rows.append(k)
+        else:
+            if w is not None:
+                write_est[k] = max(w, 0.0)
+                sum_write += max(w, 0.0)
+            if row.get("solver_and_overhead_est_s") is not None:
+                sum_solver += row["solver_and_overhead_est_s"]
+                n_solver += 1
+        pl = ctx.poll_last_change.get(mt_name or "")
         if pl is not None:
             row["poll_last_size_change_local"] = pl
             if e.dt is not None:
                 row["write_duration_poll_est_s"] = secs(e.dt, pl)
-        row["flags"] = rflags
+        row["_rflags"], row["_unreliable"] = rflags, row_unreliable
         rows.append(row)
         prev_dt, prev_k = e.dt, k
 
@@ -494,7 +578,9 @@ def analyse_run(ctx: RunContext, log_text: str | None) -> tuple[dict, list[dict]
     exp_k = [k for k, _ in expected]
     if exp_k and logged and len(logged) < len(exp_k):
         flags.append(f"outputs_missing_in_log:{len(exp_k) - len(logged)}")
-    sm = ctx.summary
+    if unreliable_rows:
+        flags.append("unreliable_timestep_estimates:" + ",".join(str(k) for k in unreliable_rows))
+        flags.append("estimate_sums_suppressed_unreliable_rows")
     overall = None
     if ctx.runtime_s and ctx.end_to_end_s and ctx.run_status == "completed_validated":
         overall = ctx.runtime_s / ctx.end_to_end_s
@@ -507,20 +593,70 @@ def analyse_run(ctx: RunContext, log_text: str | None) -> tuple[dict, list[dict]
         "log_span_s": secs(first_log, last_log),
         "initialization_total_s": init_total, "mesh_phase_label": mesh_label, "mesh_phase_s": init["mesh_phase_s"],
         "output_phase_s": output_phase, "final_phase_s": final_phase, "decomposition_residual_s": residual,
-        "sum_write_est_s": sum_write if write_est else None,
-        "sum_solver_and_overhead_est_s": sum_solver if n_solver else None,
+        "sum_write_est_s": sum_write if write_est and not unreliable_rows else None,
+        "sum_solver_and_overhead_est_s": sum_solver if n_solver and not unreliable_rows else None,
         "expected_outputs": len(exp_k) if ctx.expected else None, "logged_outputs": len(logged),
         "valid_outputs": sm.get("valid_outputs"), "simulation_runtime_s": ctx.runtime_s,
         "sim_seconds_per_wall_second_overall": overall,
-        "cpu_total_s": ffloat(sm.get("cpu_total_s")), "mean_cpu_cores_used": ffloat(sm.get("mean_cpu_cores_used")),
+        "cpu_total_s": ffloat(sm.get("cpu_total_s")), "cpu_time_source": sm.get("cpu_time_source"),
+        "mean_cpu_cores_used": ffloat(sm.get("mean_cpu_cores_used")),
         "peak_working_set_gib": gib(sm.get("peak_working_set_bytes")),
         "peak_working_set_source": sm.get("peak_working_set_source"),
         "peak_private_gib": gib(sm.get("peak_private_bytes")),
         "min_system_free_ram_gib": gib(sm.get("min_system_free_ram_bytes")),
         "n_resource_samples": sm.get("n_resource_samples"),
-        "flags": sorted(set(flags)),
+        "qc_duration_s": ffloat(sm.get("qc_duration_s")), "mesh_bookkeeping_s": ffloat(sm.get("mesh_bookkeeping_s")),
+        "backup_duration_s": ffloat(sm.get("backup_duration_s")),
     }
-    init["flags"] = sorted(set(flags))
+
+    # ---------------- timing QC ----------------
+    flags = sorted(set(flags))
+    unreliable = [f for f in flags if f.startswith(UNRELIABLE_FLAG_PREFIXES)]
+    warnings = [f for f in flags if f not in unreliable] + (["missing_events"] if missing else [])
+    run_qc = timing_status(unreliable, warnings, log_available)
+    suppress = run_qc in ("unreliable", "unavailable")
+    if suppress:
+        for c in INIT_LOG_DERIVED:
+            init[c] = None
+        for c in PERF_LOG_DERIVED:
+            perf[c] = None
+        flags.append(f"log_derived_timings_suppressed:{run_qc}")
+    init["timing_qc_status"] = perf["timing_qc_status"] = run_qc
+    init["flags"] = perf["flags"] = flags
+
+    for row in rows:
+        rflags, row_unrel = row.pop("_rflags"), row.pop("_unreliable")
+        if suppress:
+            row["timing_qc_status"] = run_qc
+            for c in TIMESTEP_LOG_DERIVED:
+                row.pop(c, None)
+            rflags.append(f"log_derived_timings_suppressed:{run_qc}")
+        elif row_unrel:
+            row["timing_qc_status"] = "unreliable"
+            for c in TIMESTEP_ESTIMATES:
+                row.pop(c, None)
+            rflags.append("estimates_suppressed:" + ",".join(row_unrel))
+        elif row["status"] == "not_in_log":
+            row["timing_qc_status"] = "unavailable"
+        else:
+            row["timing_qc_status"] = "ok_with_warnings" if (rflags or run_qc == "ok_with_warnings") else "ok"
+        row["flags"] = rflags
+        row["timing_provenance"] = provenance_label(row, TIMESTEP_PROVENANCE)
+
+    init["timing_provenance"] = provenance_label(init, INIT_PROVENANCE)
+    over: dict[str, str] = {}
+    e2e_src = (ctx.end_to_end_source or "").lower()
+    if "interrupt" in e2e_src or sm.get("execution_status") in ("interrupted", "timeout_killed", "runner_error"):
+        over["end_to_end_s"] = "lower_bound_stopwatch_until_termination"
+    elif e2e_src and "stopwatch" not in e2e_src:
+        over["end_to_end_s"] = "wall_clock_difference"
+    if "lower bound" in (sm.get("cpu_time_source") or ""):
+        over["cpu_total_s"] = over["mean_cpu_cores_used"] = "lower_bound_last_sample"
+    if "after exit" not in (sm.get("peak_working_set_source") or "after exit"):
+        over["peak_working_set_gib"] = "lower_bound_sampled"
+    if "after exit" not in (sm.get("peak_private_source") or "after exit"):
+        over["peak_private_gib"] = "lower_bound_sampled"
+    perf["timing_provenance"] = provenance_label(perf, PERF_PROVENANCE, over)
     return init, rows, perf
 
 
@@ -589,7 +725,7 @@ def analyse_session(session_dir: Path, out_dir: Path | None = None) -> dict:
                 "session_id": session_id, "run_id": rid, "rainfall_id": ctx.rainfall_id, "config_id": ctx.config_id,
                 "mesh_mode": ctx.mesh_mode, "run_status": status, "execution_status": sm.get("execution_status"),
                 "output_status": sm.get("output_status"), "hydro_qc_status": sm.get("hydro_qc_status"),
-                "flags": ["not_launched"]})
+                "timing_qc_status": "not_applicable", "flags": ["not_launched"]})
             report_runs.append({"run_id": rid, "run_status": status, "launched": False})
             continue
         log_text = log_path.read_text(encoding="utf-8", errors="replace") if log_path.exists() else None
@@ -617,84 +753,405 @@ def analyse_session(session_dir: Path, out_dir: Path | None = None) -> dict:
 
 
 DEFINITIONS = {
-    "end_to_end_s": "runner monotonic stopwatch from immediately before process launch to process exit",
+    "output_interval_not_numerical_timestep": (
+        "timestep_timings.csv has one row per OUTPUT, not per numerical timestep. CityCAT's internal "
+        "(adaptive) numerical timesteps are not logged; an output interval contains many of them plus "
+        "the writing of the previous file."),
+    "end_to_end_s": "runner monotonic stopwatch from immediately before process launch to process exit (CityCAT process only; runner QC, mesh bookkeeping and backup are excluded and reported separately)",
+    "qc_duration_s": "runner stopwatch: output inventory and RSL/max-depth validation after the process exited",
+    "mesh_bookkeeping_s": "runner stopwatch: mesh compatibility check before launch plus mesh record update after exit",
+    "backup_duration_s": "runner stopwatch: per-run backup of logs and metadata (empty when backup is disabled)",
     "initialization_total_s": "launch (runner clock) to 'Started writing' of T0 (CityCAT log, 1 s resolution)",
     "mesh_phase_s": "'Generating raster' to 'Raster Generated'; mesh creation under -cmesh, loading/regeneration otherwise (to be confirmed per executable)",
-    "output_interval_wallclock_s": "difference of consecutive 'Started writing' log times: wall-clock time of one output interval, NOT an exact solver time",
+    "output_interval_wallclock_s": "difference of consecutive 'Started writing' log times: wall-clock time of one output interval, NOT an exact solver time and NOT a numerical timestep",
     "write_duration_est_s": "estimate: file last-write time minus its log write-start time",
     "solver_and_overhead_est_s": "estimate: output interval minus the estimated write time of the previous file",
     "final_phase_s": "last 'Started writing' to process exit (last RSL, max-depth file, teardown); mixed clocks, runner time floored to 1 s",
     "decomposition_residual_s": "end_to_end_s minus (initialization + output phase + final phase); non-zero by clock resolution and launch overhead",
+    "timing_qc_status": {
+        "ok": "CityCAT log present, belongs to this run, monotonic, no warnings",
+        "ok_with_warnings": "usable; see flags (e.g. missing events, inferred midnight rollover, estimates within clock resolution, rows marked unreliable)",
+        "unreliable": "stale log suspected, non-monotonic times, entries of another run, duplicate entries or UTC offset change; log-derived columns are left empty, reasons in flags",
+        "unavailable": "no CityCAT log (or no timed events); log-derived columns are empty",
+        "not_applicable": "run not launched",
+        "row_level": "in timestep_timings.csv a row is 'unreliable' when its write or solver estimate is negative beyond the 1 s clock resolution; its estimates are left empty and excluded from the run sums",
+        "process_metrics": "end_to_end_s, CPU time and peak memory come from the runner and the OS and are kept whatever the timing_qc_status",
+    },
+    "provenance_classes": {
+        "exact_stopwatch": "runner System.Diagnostics.Stopwatch (monotonic, sub-millisecond)",
+        "lower_bound_stopwatch_until_termination": "stopwatch until the process was killed or the runner stopped: a lower bound of the runtime",
+        "wall_clock_difference": "difference of two wall-clock times given on the command line",
+        "log_timestamp_1s": "CityCAT log time, local, truncated to the second",
+        "log_measured_1s": "difference of two CityCAT log times (+/-1 s)",
+        "mixed_clock_pm1s": "runner time floored to the second combined with a CityCAT log time (+/-1 s)",
+        "derived_from_log_measured_1s": "computed from log_measured_1s values",
+        "derived_from_exact_stopwatch": "computed from an exact_stopwatch value",
+        "derived_mixed_clock": "computed from exact_stopwatch and mixed_clock_pm1s values",
+        "filesystem_timestamp": "file last-write time from the filesystem",
+        "estimate_mtime_minus_log": "estimate from filesystem last-write time and CityCAT log time",
+        "poll_observation": "runner directory polling: true event lies within one poll interval before",
+        "estimate_poll_upper_bound": "poll observation minus log time: an upper-bound estimate",
+        "exact_process_counter": "OS process counter read after exit",
+        "lower_bound_last_sample": "last monitoring sample before exit: a lower bound",
+        "exact_os_peak_counter": "OS peak counter (GetProcessMemoryInfo after exit)",
+        "lower_bound_sampled": "maximum of periodic samples: a lower bound",
+        "sampled_lower_bound": "minimum of periodic samples (true minimum may be lower)",
+    },
 }
 
 
 # ---------------------------------------------------------------------------
 # Output comparison (mesh-reuse equivalence test)
 # ---------------------------------------------------------------------------
-def _rsl_index(directory: Path) -> dict[int, Path]:
-    out = {}
-    for p in directory.glob("*.rsl"):
-        m = RSL_NAME.match(p.name)
-        if m:
-            out[int(m["k"])] = p
-    return out
+# EQUAL is reported only when both directories hold the complete, valid and
+# identical-within-tolerance output set of one run each. Two equally
+# incomplete or equally invalid simulations are DIFFERENT, never EQUAL.
+NUMBER_RX = re.compile(r"^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$")
+NONFINITE_TOKENS = {
+    "nan", "inf", "infinity", "1.#ind", "1.#qnan", "1.#snan", "1.#inf", "nan(ind)", "nan(snan)",
+    "snan", "qnan", "\u221e",
+}
+RSL_HEADER_RX = re.compile(r"^\s*XCen\s+YCen\s+Depth\s+Vx\s+Vy\s+T_(?P<t>[-+0-9.eE]+)_sec\s*$")
+MAX_DEPTH_NAME = re.compile(r"^R(?P<r>\d+)_C(?P<c>\d+)_max_depth\.csv$")
+TIME_TOL_S = 1e-3
+MAX_REASONS = 8
+COMPARE_COLUMNS = [
+    "kind", "output_index", "expected_time_s", "file_a", "file_b", "status", "reasons",
+    "rows_a", "rows_b", "header_time_a", "header_time_b",
+    "malformed_rows_a", "malformed_rows_b", "nonfinite_rows_a", "nonfinite_rows_b",
+    "negative_depth_rows_a", "negative_depth_rows_b", "duplicate_coordinates_a", "duplicate_coordinates_b",
+    "coordinate_mismatches", "max_abs_diff_depth", "max_abs_diff_vx", "max_abs_diff_vy",
+    "abs_tol_depth", "abs_tol_velocity", "neg_depth_tol", "expected_cells", "expected_outputs",
+]
 
 
-def compare_rsl_files(a: Path, b: Path, abs_tol: float) -> dict:
-    res = {"file_a": a.name, "file_b": b.name, "rows_a": 0, "rows_b": 0, "coordinate_mismatches": 0,
-           "max_abs_diff_depth": 0.0, "max_abs_diff_vx": 0.0, "max_abs_diff_vy": 0.0, "nonfinite_rows": 0}
-    with open(a, encoding="ascii", errors="replace") as fa, open(b, encoding="ascii", errors="replace") as fb:
-        ha, hb = fa.readline(), fb.readline()
-        res["header_time_a"] = ha.split()[-1] if ha.split() else ""
-        res["header_time_b"] = hb.split()[-1] if hb.split() else ""
-        while True:
-            la, lb = fa.readline(), fb.readline()
-            if not la and not lb:
-                break
-            if la:
-                res["rows_a"] += 1
-            if lb:
-                res["rows_b"] += 1
-            if not la or not lb:
-                continue
-            ta, tb = la.split(), lb.split()
-            if len(ta) != 5 or len(tb) != 5 or ta[0] != tb[0] or ta[1] != tb[1]:
-                res["coordinate_mismatches"] += 1
-                continue
-            for col, i in (("depth", 2), ("vx", 3), ("vy", 4)):
-                va, vb = float(ta[i]), float(tb[i])
-                if not (math.isfinite(va) and math.isfinite(vb)):
-                    res["nonfinite_rows"] += 1
+def classify_token(tok: str) -> tuple[str, float | None]:
+    """Return ('ok', value) | ('nonfinite', None) | ('malformed', None).
+
+    Strict decimal syntax only (Python's float() would also accept '1_0',
+    'nan', 'infinity'). Windows CRT / .NET spellings of NaN and infinity are
+    recognised case-insensitively; a value that overflows to +/-inf (e.g.
+    1e400) is non-finite.
+    """
+    if NUMBER_RX.match(tok):
+        v = float(tok)
+        return ("ok", v) if math.isfinite(v) else ("nonfinite", None)
+    low = tok.lower().lstrip("+-")
+    if low in NONFINITE_TOKENS or low.startswith("nan(") or "\u221e" in low:
+        return "nonfinite", None
+    return "malformed", None
+
+
+def parse_data_row(line: str, nfields: int, sep: str | None) -> tuple[str, list[float | None] | None]:
+    """('ok', values) | ('nonfinite', values with None for non-finite fields) | ('malformed', None)."""
+    toks = line.strip().split(sep) if sep else line.split()
+    if len(toks) != nfields:
+        return "malformed", None
+    vals: list[float | None] = []
+    status = "ok"
+    for t in toks:
+        st, v = classify_token(t.strip())
+        if st == "malformed":
+            return "malformed", None
+        if st == "nonfinite":
+            status = "nonfinite"
+        vals.append(v)
+    return status, vals
+
+
+def _data_lines(fh) -> Iterable[tuple[int, str]]:
+    for i, line in enumerate(fh, start=2):
+        if line.strip():
+            yield i, line
+
+
+def minutes_label_consistent(label: str, t: float) -> bool:
+    """File-name minutes agree with the simulation time to the precision the
+    label is printed with (half a unit in its last digit, at least 1e-3 s)."""
+    if not NUMBER_RX.match(label):
+        return False
+    decimals = len(label.split(".", 1)[1]) if "." in label else 0
+    tol = max(TIME_TOL_S, 60.0 * 0.5 * 10.0 ** (-decimals))
+    return abs(float(label) * 60.0 - t) <= tol
+
+
+class _Side:
+    """Per-file statistics of one side (A or B) of a comparison."""
+
+    def __init__(self) -> None:
+        self.rows = 0
+        self.malformed = 0
+        self.nonfinite = 0
+        self.negative = 0
+        self.duplicates = 0
+        self.first_bad: list[str] = []
+        self._seen: set[int] = set()
+
+    def note(self, msg: str) -> None:
+        if len(self.first_bad) < 3:
+            self.first_bad.append(msg)
+
+    def add(self, line_no: int, line: str, nfields: int, sep: str | None, neg_tol: float) -> list[float] | None:
+        self.rows += 1
+        st, vals = parse_data_row(line, nfields, sep)
+        if st == "malformed":
+            self.malformed += 1
+            self.note(f"line {line_no} malformed")
+            return None
+        assert vals is not None
+        if st == "nonfinite":
+            self.nonfinite += 1
+            self.note(f"line {line_no} non-finite")
+        if vals[0] is not None and vals[1] is not None:
+            # 64-bit hash of the coordinate pair: a collision can only produce
+            # a false 'duplicate' (fail-safe), never hide a real one.
+            h = hash((vals[0], vals[1]))
+            if h in self._seen:
+                self.duplicates += 1
+                self.note(f"line {line_no} duplicate coordinates")
+            else:
+                self._seen.add(h)
+        if vals[2] is not None and vals[2] < -neg_tol:
+            self.negative += 1
+            self.note(f"line {line_no} depth {vals[2]} < -{neg_tol}")
+        return vals if st == "ok" else None  # type: ignore[return-value]
+
+
+def compare_table_files(a: Path, b: Path, *, kind: str, expected_time: float | None, minutes_a: str | None,
+                        minutes_b: str | None, tol_depth: float, tol_vel: float, neg_tol: float,
+                        expected_cells: int | None) -> dict:
+    """Stream two RSL (kind='rsl') or max-depth (kind='max_depth') files row by
+    row. Never raises on malformed content: every problem becomes a reason."""
+    rsl = kind == "rsl"
+    nfields, sep = (5, None) if rsl else (3, ",")
+    res: dict[str, Any] = {"kind": kind, "file_a": a.name, "file_b": b.name, "expected_time_s": expected_time,
+                           "coordinate_mismatches": 0, "max_abs_diff_depth": 0.0}
+    if rsl:
+        res.update(max_abs_diff_vx=0.0, max_abs_diff_vy=0.0)
+    n_compared = 0
+    reasons: list[str] = []
+    sa, sb = _Side(), _Side()
+    try:
+        with open(a, encoding="utf-8", errors="replace", newline=None) as fa, \
+                open(b, encoding="utf-8", errors="replace", newline=None) as fb:
+            ha, hb = fa.readline().strip(), fb.readline().strip()
+            for side, h, mins in (("a", ha, minutes_a), ("b", hb, minutes_b)):
+                if rsl:
+                    m = RSL_HEADER_RX.match(h)
+                    if not m:
+                        reasons.append(f"{side}: header missing or unexpected ({h[:60]!r})")
+                        continue
+                    st, ht = classify_token(m["t"])
+                    res[f"header_time_{side}"] = ht if st == "ok" else m["t"]
+                    if st != "ok" or expected_time is None or abs(ht - expected_time) > TIME_TOL_S:  # type: ignore[operator]
+                        reasons.append(f"{side}: header time {m['t']} s != expected {fmt(expected_time)} s")
+                    if mins is not None and (expected_time is None or not minutes_label_consistent(mins, expected_time)):
+                        reasons.append(f"{side}: file-name minutes '{mins}' inconsistent with {fmt(expected_time)} s")
+                elif not re.match(r"^XCen,YCen,Depth$", h.replace(" ", "")):
+                    reasons.append(f"{side}: max-depth header unexpected ({h[:60]!r})")
+            if not rsl and ha != hb:
+                reasons.append("max-depth headers differ")
+            ia, ib = _data_lines(fa), _data_lines(fb)
+            sentinel = (0, None)
+            while True:
+                na, la = next(ia, sentinel)
+                nb, lb = next(ib, sentinel)
+                if la is None and lb is None:
+                    break
+                va = sa.add(na, la, nfields, sep, neg_tol) if la is not None else None
+                vb = sb.add(nb, lb, nfields, sep, neg_tol) if lb is not None else None
+                if va is None or vb is None:
                     continue
-                d = abs(va - vb)
-                key = f"max_abs_diff_{col}"
-                if d > res[key]:
-                    res[key] = d
-    same = (res["rows_a"] == res["rows_b"] and res["coordinate_mismatches"] == 0 and res["nonfinite_rows"] == 0
-            and res["header_time_a"] == res["header_time_b"]
-            and max(res["max_abs_diff_depth"], res["max_abs_diff_vx"], res["max_abs_diff_vy"]) <= abs_tol)
-    res["status"] = "equal_within_tolerance" if same else "different"
+                if va[0] != vb[0] or va[1] != vb[1]:
+                    res["coordinate_mismatches"] += 1
+                    continue
+                n_compared += 1
+                cols = (("depth", 2), ("vx", 3), ("vy", 4)) if rsl else (("depth", 2),)
+                for col, i in cols:
+                    d = abs(va[i] - vb[i])
+                    key = f"max_abs_diff_{col}"
+                    if d > res[key]:
+                        res[key] = d
+    except OSError as exc:
+        reasons.append(f"read error: {exc}")
+    for side, s in (("a", sa), ("b", sb)):
+        res[f"rows_{side}"] = s.rows
+        res[f"malformed_rows_{side}"] = s.malformed
+        res[f"nonfinite_rows_{side}"] = s.nonfinite
+        res[f"negative_depth_rows_{side}"] = s.negative
+        res[f"duplicate_coordinates_{side}"] = s.duplicates
+        if s.rows == 0:
+            reasons.append(f"{side}: no data rows")
+        if s.malformed:
+            reasons.append(f"{side}: {s.malformed} malformed row(s) ({'; '.join(s.first_bad)})")
+        if s.nonfinite:
+            reasons.append(f"{side}: {s.nonfinite} row(s) with non-finite values")
+        if s.negative:
+            reasons.append(f"{side}: {s.negative} row(s) with depth < -{neg_tol}")
+        if s.duplicates:
+            reasons.append(f"{side}: {s.duplicates} duplicate coordinate pair(s)")
+        if rsl and expected_cells is not None and s.rows != expected_cells:
+            reasons.append(f"{side}: {s.rows} rows, expected {expected_cells} cells")
+    if sa.rows != sb.rows:
+        reasons.append(f"row counts differ (a {sa.rows}, b {sb.rows})")
+    if res["coordinate_mismatches"]:
+        reasons.append(f"{res['coordinate_mismatches']} row(s) with different coordinates")
+    if res["max_abs_diff_depth"] > tol_depth:
+        reasons.append(f"depth difference {res['max_abs_diff_depth']:.6g} > {tol_depth}")
+    if rsl:
+        for col in ("vx", "vy"):
+            if res[f"max_abs_diff_{col}"] > tol_vel:
+                reasons.append(f"{col} difference {res[f'max_abs_diff_{col}']:.6g} > {tol_vel}")
+    if n_compared == 0:  # nothing was compared: do not report a zero difference
+        for col in ("depth", "vx", "vy"):
+            if f"max_abs_diff_{col}" in res:
+                res[f"max_abs_diff_{col}"] = None
+    res["reasons"] = reasons[:MAX_REASONS] + ([f"... {len(reasons) - MAX_REASONS} more"] if len(reasons) > MAX_REASONS else [])
+    res["status"] = "different" if reasons else "equal_within_tolerance"
     return res
 
 
-def compare_outputs(dir_a: Path, dir_b: Path, abs_tol: float, out_csv: Path | None) -> int:
-    ia, ib = _rsl_index(dir_a), _rsl_index(dir_b)
-    rows = []
-    for k in sorted(set(ia) | set(ib)):
-        if k not in ia or k not in ib:
-            rows.append({"output_index": k, "file_a": ia[k].name if k in ia else "", "file_b": ib[k].name if k in ib else "",
-                         "status": "missing_in_a" if k not in ia else "missing_in_b"})
+def index_outputs(directory: Path, prefix: str | None) -> dict:
+    """RSL and max-depth files of one directory, grouped by output index."""
+    out: dict[str, Any] = {"rsl": {}, "max_depth": [], "runs": set(), "problems": []}
+    if not directory.is_dir():
+        out["problems"].append(f"not a directory: {directory}")
+        return out
+    for p in sorted(directory.iterdir()):
+        if not p.is_file():
             continue
-        r = compare_rsl_files(ia[k], ib[k], abs_tol)
-        r["output_index"] = k
-        rows.append(r)
+        m = RSL_NAME.match(p.name)
+        md = MAX_DEPTH_NAME.match(p.name)
+        if not (m or md):
+            continue
+        rc = f"R{(m or md)['r']}_C{(m or md)['c']}"
+        if prefix and rc != prefix:
+            continue
+        out["runs"].add(rc)
+        if m:
+            out["rsl"].setdefault(int(m["k"]), []).append((p, m["min"]))
+        else:
+            out["max_depth"].append(p)
+    if len(out["runs"]) > 1:
+        out["problems"].append(f"outputs of more than one run ({', '.join(sorted(out['runs']))}); select one with --prefix")
+    return out
+
+
+def expected_from_args(runtime: float | None, frequency: float | None,
+                       n_outputs: int | None) -> tuple[list[tuple[int, float]] | None, str]:
+    """Expected (index, time) list, or (None, reason). Reasons starting with
+    'error:' are contradictory or invalid options."""
+    if frequency is not None and (not math.isfinite(frequency) or frequency <= 0):
+        return None, "error: --frequency must be > 0"
+    if runtime is not None and (not math.isfinite(runtime) or runtime < 0):
+        return None, "error: --runtime must be >= 0"
+    if n_outputs is not None and n_outputs < 1:
+        return None, "error: --expected-outputs must be >= 1"
+    if frequency is None:
+        if runtime is not None or n_outputs is not None:
+            return None, "expected simulation times unknown: --frequency is required with --runtime or --expected-outputs"
+        return None, ""
+    if runtime is not None:
+        n = int(math.floor(runtime / frequency + 1e-9)) + 1
+        if n_outputs is not None and n_outputs != n:
+            return None, f"error: --expected-outputs {n_outputs} contradicts --runtime/--frequency ({n} outputs)"
+    elif n_outputs is not None:
+        n = n_outputs
+    else:
+        return None, "expected outputs unknown: --frequency needs --runtime or --expected-outputs"
+    return [(k, k * frequency) for k in range(n)], ""
+
+
+def compare_outputs(dir_a: Path, dir_b: Path, *, expected: list[tuple[int, float]] | None,
+                    expected_cells: int | None = None, abs_tol_depth: float = 0.0, abs_tol_velocity: float = 0.0,
+                    neg_depth_tol: float = 0.0, prefix_a: str | None = None, prefix_b: str | None = None,
+                    out_csv: Path | None = None, not_verified_reason: str = "") -> int:
+    """Return 0 (EQUAL), 1 (DIFFERENT) or 2 (NOT_VERIFIED: expected outputs unknown)."""
+    tol = {"abs_tol_depth": abs_tol_depth, "abs_tol_velocity": abs_tol_velocity, "neg_depth_tol": neg_depth_tol,
+           "expected_cells": expected_cells, "expected_outputs": len(expected) if expected is not None else None}
+    xa, xb = index_outputs(dir_a, prefix_a), index_outputs(dir_b, prefix_b)
+    rows: list[dict] = []
+    set_reasons: list[str] = [f"a: {p}" for p in xa["problems"]] + [f"b: {p}" for p in xb["problems"]]
+    exp_times = dict(expected) if expected is not None else {}
+    indices = sorted(set(xa["rsl"]) | set(xb["rsl"]) | set(exp_times))
+    rsl_rows: list[int] = []
+    for k in indices:
+        fa, fb = xa["rsl"].get(k, []), xb["rsl"].get(k, [])
+        row: dict[str, Any] = {"kind": "rsl", "output_index": k, "expected_time_s": exp_times.get(k),
+                               "file_a": ";".join(p.name for p, _ in fa), "file_b": ";".join(p.name for p, _ in fb)}
+        reasons = []
+        if expected is not None and k not in exp_times:
+            reasons.append("unexpected output index")
+        for side, files in (("a", fa), ("b", fb)):
+            if not files:
+                reasons.append(f"missing in {side}")
+            elif len(files) > 1:
+                reasons.append(f"duplicate output index in {side}")
+        if reasons or expected is None:
+            if not reasons and len(fa) == 1 and len(fb) == 1:
+                # expected outputs unknown: still compare for diagnostics
+                r = compare_table_files(fa[0][0], fb[0][0], kind="rsl", expected_time=None, minutes_a=None, minutes_b=None,
+                                        tol_depth=abs_tol_depth, tol_vel=abs_tol_velocity, neg_tol=neg_depth_tol,
+                                        expected_cells=expected_cells)
+                r["reasons"] = ["expected simulation time unknown"] + [x for x in r["reasons"] if "header time" not in x]
+                r["status"] = "not_verified"
+                row.update(r)
+                row["output_index"] = k
+            else:
+                row.update(status="different", reasons=reasons)
+            rows.append(row | tol)
+            continue
+        r = compare_table_files(fa[0][0], fb[0][0], kind="rsl", expected_time=exp_times[k], minutes_a=fa[0][1],
+                                minutes_b=fb[0][1], tol_depth=abs_tol_depth, tol_vel=abs_tol_velocity,
+                                neg_tol=neg_depth_tol, expected_cells=expected_cells)
+        row.update(r)
+        row["output_index"] = k
+        rsl_rows += [r["rows_a"], r["rows_b"]]
+        rows.append(row | tol)
+    if len(set(rsl_rows)) > 1:
+        set_reasons.append(f"row counts differ between outputs ({', '.join(str(n) for n in sorted(set(rsl_rows)))})")
+    if not indices:
+        set_reasons.append("no RSL outputs found")
+
+    # Max-depth files: compared whenever either directory has one.
+    ma, mb = xa["max_depth"], xb["max_depth"]
+    if ma or mb:
+        row = {"kind": "max_depth", "file_a": ";".join(p.name for p in ma), "file_b": ";".join(p.name for p in mb)}
+        if len(ma) == 1 and len(mb) == 1:
+            row.update(compare_table_files(ma[0], mb[0], kind="max_depth", expected_time=None, minutes_a=None,
+                                           minutes_b=None, tol_depth=abs_tol_depth, tol_vel=abs_tol_velocity,
+                                           neg_tol=neg_depth_tol, expected_cells=None))
+        else:
+            why = [f"max-depth file missing in {s}" for s, f in (("a", ma), ("b", mb)) if not f]
+            why += [f"more than one max-depth file in {s}" for s, f in (("a", ma), ("b", mb)) if len(f) > 1]
+            row.update(status="different", reasons=why)
+        rows.append(row | tol)
+
+    file_ok = all(r["status"] == "equal_within_tolerance" for r in rows)
+    if expected is None:
+        result, code = "NOT_VERIFIED", 2
+        set_reasons.insert(0, not_verified_reason or "expected outputs unknown: give --runtime and --frequency "
+                           "(or --expected-outputs with --frequency); completeness cannot be verified")
+    elif file_ok and not set_reasons:
+        result, code = "EQUAL", 0
+    else:
+        result, code = "DIFFERENT", 1
+    n_bad = sum(r["status"] != "equal_within_tolerance" for r in rows)
+    if n_bad:
+        set_reasons.append(f"{n_bad} file comparison(s) not equal within tolerance or not verified")
+    rows.append({"kind": "result", "status": result, "reasons": set_reasons} | tol)
     if out_csv:
-        write_csv(out_csv, COMPARE_COLUMNS, rows)
-    ok = bool(rows) and all(r["status"] == "equal_within_tolerance" for r in rows)
-    for r in rows:
-        print(f"T{r['output_index']}: {r['status']}  depth {fmt(r.get('max_abs_diff_depth'))}  vx {fmt(r.get('max_abs_diff_vx'))}  vy {fmt(r.get('max_abs_diff_vy'))}")
-    print("RESULT:", "EQUAL" if ok else "DIFFERENT", f"(abs_tol={abs_tol})")
-    return 0 if ok else 1
+        write_csv(out_csv, COMPARE_COLUMNS, [r | {"reasons": " | ".join(r.get("reasons") or [])} for r in rows])
+    for r in rows[:-1]:
+        label = f"T{r['output_index']}" if r["kind"] == "rsl" else "max_depth"
+        print(f"{label}: {r['status']}  rows {fmt(r.get('rows_a'))}/{fmt(r.get('rows_b'))}  "
+              f"depth {fmt(r.get('max_abs_diff_depth'))}  vx {fmt(r.get('max_abs_diff_vx'))}  vy {fmt(r.get('max_abs_diff_vy'))}"
+              + (f"  [{'; '.join(r['reasons'])}]" if r.get("reasons") else ""))
+    for reason in set_reasons:
+        print(f"  - {reason}")
+    print(f"RESULT: {result} (abs_tol_depth={abs_tol_depth}, abs_tol_velocity={abs_tol_velocity}, "
+          f"neg_depth_tol={neg_depth_tol}, expected_outputs={tol['expected_outputs']}, expected_cells={expected_cells})")
+    return code
 
 
 # ---------------------------------------------------------------------------
@@ -709,6 +1166,8 @@ def main(argv: list[str] | None = None) -> int:
     lg = sub.add_parser("log", help="analyse one raw CityCat_Log.txt")
     lg.add_argument("--log", required=True, type=Path)
     lg.add_argument("--run-id", default="")
+    lg.add_argument("--rainfall-id", type=int, help="rainfall ID of the run (default: first R<r>_C<c> file named in the log)")
+    lg.add_argument("--config-id", type=int, help="config ID of the run (default: as --rainfall-id)")
     lg.add_argument("--runtime", type=float, help="SimulationRunTime (s)")
     lg.add_argument("--frequency", type=float, help="OutputFrequency (s)")
     lg.add_argument("--mesh-mode", default="", choices=["", "create", "reuse", "none"])
@@ -719,7 +1178,17 @@ def main(argv: list[str] | None = None) -> int:
     c = sub.add_parser("compare-outputs", help="compare RSL outputs of two runs (mesh-reuse equivalence)")
     c.add_argument("--dir-a", required=True, type=Path)
     c.add_argument("--dir-b", required=True, type=Path)
-    c.add_argument("--abs-tol", type=float, default=0.0)
+    c.add_argument("--runtime", type=float, help="SimulationRunTime (s); with --frequency defines the expected outputs")
+    c.add_argument("--frequency", type=float, help="OutputFrequency (s)")
+    c.add_argument("--expected-outputs", type=int, help="number of outputs T0..T(N-1); needs --frequency for their times")
+    c.add_argument("--expected-cells", type=int, help="require exactly this many data rows in every RSL file")
+    c.add_argument("--abs-tol", type=float, default=0.0, help="absolute tolerance for depth and velocities (default 0: bitwise-equal values)")
+    c.add_argument("--abs-tol-depth", type=float, help="override --abs-tol for depth (also used for max-depth files)")
+    c.add_argument("--abs-tol-velocity", type=float, help="override --abs-tol for Vx and Vy")
+    c.add_argument("--neg-depth-tol", type=float, default=0.0,
+                   help="depths below -tol are invalid (default 0; confirm with the CityCAT developers)")
+    c.add_argument("--prefix-a", help="select one run in dir A, e.g. R1_C1 (needed if A holds several runs)")
+    c.add_argument("--prefix-b", help="select one run in dir B, e.g. R2_C1")
     c.add_argument("--out-csv", type=Path)
     args = ap.parse_args(argv)
 
@@ -739,8 +1208,9 @@ def main(argv: list[str] | None = None) -> int:
         end = to_local_naive(args.end_local, None)
         e2e = secs(launch, end)
         m = re.search(r"R(\d+)_C(\d+)_T\d+_", text)
-        ctx = RunContext(session_id="", run_id=args.run_id or args.log.stem,
-                         rainfall_id=int(m.group(1)) if m else None, config_id=int(m.group(2)) if m else None,
+        rid = args.rainfall_id if args.rainfall_id is not None else (int(m.group(1)) if m else None)
+        cid = args.config_id if args.config_id is not None else (int(m.group(2)) if m else None)
+        ctx = RunContext(session_id="", run_id=args.run_id or args.log.stem, rainfall_id=rid, config_id=cid,
                          mesh_mode=args.mesh_mode, run_status="unknown_raw_log", launch_local=launch, end_local=end,
                          end_to_end_s=e2e, end_to_end_source="--launch-local/--end-local (wall clock)" if e2e is not None else "",
                          runtime_s=args.runtime, frequency_s=args.frequency, expected=expected)
@@ -755,7 +1225,21 @@ def main(argv: list[str] | None = None) -> int:
         print(f"wrote timing tables to {args.out_dir}")
         return 0
     if args.cmd == "compare-outputs":
-        return compare_outputs(args.dir_a, args.dir_b, args.abs_tol, args.out_csv)
+        expected, why = expected_from_args(args.runtime, args.frequency, args.expected_outputs)
+        for name in ("abs_tol", "abs_tol_depth", "abs_tol_velocity", "neg_depth_tol"):
+            v = getattr(args, name)
+            if v is not None and (not math.isfinite(v) or v < 0):
+                ap.error(f"--{name.replace('_', '-')} must be a finite number >= 0")
+        if args.expected_cells is not None and args.expected_cells < 1:
+            ap.error("--expected-cells must be >= 1")
+        if why.startswith("error:"):
+            ap.error(why[6:].strip())
+        return compare_outputs(
+            args.dir_a, args.dir_b, expected=expected, expected_cells=args.expected_cells,
+            abs_tol_depth=args.abs_tol if args.abs_tol_depth is None else args.abs_tol_depth,
+            abs_tol_velocity=args.abs_tol if args.abs_tol_velocity is None else args.abs_tol_velocity,
+            neg_depth_tol=args.neg_depth_tol, prefix_a=args.prefix_a, prefix_b=args.prefix_b,
+            out_csv=args.out_csv, not_verified_reason=why)
     return 2
 
 
