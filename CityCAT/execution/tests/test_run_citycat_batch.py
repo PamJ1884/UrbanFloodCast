@@ -1,0 +1,660 @@
+"""Integration tests for run_citycat_batch.ps1 with a mock CityCAT executable.
+
+The runner is executed for real by PowerShell; CityCAT is replaced by
+``mock_citycat.py`` (launched through the manifest ``launcher`` field).
+
+PowerShell selection:
+  * default: ``pwsh`` on PATH (PowerShell 7);
+  * set ``CITYCAT_TEST_PWSH=powershell.exe`` on Windows to test Windows
+    PowerShell 5.1.
+The whole module is skipped when no PowerShell is found.
+
+Run from the repository root:
+
+    python -m unittest discover -s CityCAT/execution/tests -v
+"""
+
+from __future__ import annotations
+
+import csv
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+EXECUTION = HERE.parent
+RUNNER = EXECUTION / "run_citycat_batch.ps1"
+MOCK = HERE / "mock_citycat.py"
+sys.path.insert(0, str(EXECUTION))
+
+import analyse_citycat_performance as acp  # noqa: E402
+
+PWSH = os.environ.get("CITYCAT_TEST_PWSH") or shutil.which("pwsh")
+IS_WINDOWS_PS = bool(PWSH) and Path(PWSH).name.lower().startswith("powershell")
+
+SUMMARY_COLUMNS = None  # read from the first summary written, then compared across tests
+
+CONFIG_TEMPLATE = """<CityCatConfiguration>
+    <NumericalScheme><Scheme>6</Scheme><FluxLimiterFunction>1</FluxLimiterFunction><SlopeLimiterFunction>4</SlopeLimiterFunction></NumericalScheme>
+    <SimulationRunTime units="secs">{runtime}</SimulationRunTime>
+    <OutputFrequency units="secs">{freq}</OutputFrequency>
+    <InitialDt units="secs">0.001</InitialDt>
+    <BuildingsAlgorithm>{ba}</BuildingsAlgorithm>
+    <RainfallData spatial="False" zones="1" />
+    <PermeableAreas>1</PermeableAreas>
+    <CreateMaxDepthFile fileformat="csv">True</CreateMaxDepthFile>
+    <OpenExternalBoundaries>False</OpenExternalBoundaries>
+</CityCatConfiguration>
+"""
+
+
+def make_workdir(root: Path, rainfalls=(1, 2, 3), configs=None) -> Path:
+    """400-cell (20 x 20) flat box like EXP_RAIN_QC_01_NewBuild."""
+    configs = configs or {1: (900, 300)}
+    wd = root / "wd"
+    wd.mkdir()
+    hdr = "ncols 20\nnrows 20\nxllcorner 446340\nyllcorner 129215\ncellsize 5\nNODATA_value -9999\n"
+    (wd / "Domain_DEM.asc").write_text(hdr + "\n".join(" ".join(["10.000"] * 20) for _ in range(20)) + "\n")
+    (wd / "Buildings.txt").write_text("0\n")
+    (wd / "GreenAreas.txt").write_text("0\n")
+    for c, (rt, fq) in configs.items():
+        (wd / f"CityCat_Config_{c}.txt").write_text(CONFIG_TEMPLATE.format(runtime=rt, freq=fq, ba=1))
+    for r in rainfalls:
+        rt = max(v[0] for v in configs.values())
+        (wd / f"Rainfall_Data_{r}.txt").write_text(f"* * * test {r}\n* * *\n3\n* * * time_s rainfall_m_s\n0 0\n300 0.00002\n{rt} 0\n")
+    return wd
+
+
+def write_manifest(wd: Path, runs: list[dict], behaviour: dict | None = None, **over) -> Path:
+    m = {
+        "schema_version": "1.0", "experiment_id": "TEST", "working_directory": str(wd),
+        "executable": str(MOCK), "launcher": sys.executable,
+        "monitor_interval_seconds": 0.3, "output_poll_seconds": 0.1,
+        "mesh": {"allow_unvalidated_reuse": True},
+        "runs": runs,
+    }
+    for k, v in over.items():
+        m[k] = v
+    p = wd.parent / "manifest.json"
+    p.write_text(json.dumps(m, indent=2))
+    if behaviour is not None:
+        (wd / "mock_behaviour.json").write_text(json.dumps(behaviour))
+    return p
+
+
+def pwsh_cmd(manifest: Path, *extra: str) -> list[str]:
+    cmd = [PWSH, "-NoProfile", "-NonInteractive"]
+    if IS_WINDOWS_PS:
+        cmd += ["-ExecutionPolicy", "Bypass"]
+    return cmd + ["-File", str(RUNNER), "-Manifest", str(manifest), *extra]
+
+
+def run_runner(manifest: Path, *extra: str, timeout: int = 180) -> subprocess.CompletedProcess:
+    # stdout is piped: the snap build of pwsh used for development aborts when
+    # attached to a non-interactive console.
+    return subprocess.run(pwsh_cmd(manifest, *extra), capture_output=True, text=True, timeout=timeout)
+
+
+def sessions(wd: Path) -> list[Path]:
+    root = wd / "citycat_runner_logs" / "sessions"
+    return sorted(root.iterdir()) if root.exists() else []
+
+
+def read_csv(p: Path) -> list[dict]:
+    with open(p, newline="", encoding="utf-8") as fh:
+        return list(csv.DictReader(fh))
+
+
+def summary(sd: Path) -> dict[str, dict]:
+    return {r["run_id"]: r for r in read_csv(sd / "simulation_summary.csv")}
+
+
+def header(p: Path) -> list[str]:
+    with open(p, newline="", encoding="utf-8") as fh:
+        return next(csv.reader(fh))
+
+
+def pid_alive(pid: int) -> bool:
+    """Read-only liveness check. Never use os.kill(pid, 0) on Windows: there
+    it terminates the process instead of probing it."""
+    if os.name == "nt":
+        import ctypes
+        k32 = ctypes.windll.kernel32
+        h = k32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not h:
+            return False
+        code = ctypes.c_ulong()
+        ok = k32.GetExitCodeProcess(h, ctypes.byref(code))
+        k32.CloseHandle(h)
+        return bool(ok) and code.value == 259  # STILL_ACTIVE
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    try:  # zombie processes still answer kill(0)
+        return "Z" not in Path(f"/proc/{pid}/stat").read_text().split()[2]
+    except OSError:
+        return True
+
+
+@unittest.skipUnless(PWSH, "PowerShell (pwsh or powershell.exe) not available")
+class RunnerTestCase(unittest.TestCase):
+    def setUp(self):
+        self._td = tempfile.TemporaryDirectory()
+        self.root = Path(self._td.name)
+
+    def tearDown(self):
+        self._td.cleanup()
+
+    def assertRun(self, proc: subprocess.CompletedProcess, code: int):
+        self.assertEqual(proc.returncode, code, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}")
+
+
+class TestSuccessfulRuns(RunnerTestCase):
+    def test_create_then_reuse_records_everything(self):
+        wd = make_workdir(self.root)
+        m = write_manifest(wd, [
+            {"rainfall_id": 1, "config_id": 1, "mesh_mode": "create"},
+            {"rainfall_id": 2, "config_id": 1, "mesh_mode": "reuse"},
+        ], {"default": {"seconds_per_output": 0.4}})
+        p = run_runner(m)
+        self.assertRun(p, 0)
+        sd = sessions(wd)[-1]
+        s = summary(sd)
+        self.assertEqual(list(s), ["R1C1", "R2C1"])
+        for rid in s:
+            self.assertEqual(s[rid]["run_status"], "completed_validated")
+            self.assertEqual(s[rid]["execution_status"], "success")
+            self.assertEqual(s[rid]["output_status"], "complete")
+            self.assertEqual(s[rid]["hydro_qc_status"], "pass")
+            self.assertEqual(s[rid]["exit_code"], "0")
+            self.assertEqual(s[rid]["exit_code_source"], "Process.ExitCode")
+            self.assertEqual(s[rid]["expected_outputs"], "4")
+            self.assertEqual(s[rid]["valid_outputs"], "4")
+            self.assertEqual(s[rid]["rsl_data_rows"], "400")
+            self.assertEqual(s[rid]["citycat_log_status"], "captured_verified")
+            self.assertGreater(float(s[rid]["wall_clock_s"]), 1.0)
+            self.assertIn("Stopwatch", s[rid]["wall_clock_source"])
+            self.assertGreaterEqual(int(s[rid]["n_resource_samples"]), 2)
+            self.assertTrue(s[rid]["peak_working_set_bytes"])
+            self.assertTrue(s[rid]["min_system_free_ram_bytes"])
+            self.assertTrue((sd / "runs" / rid / "CityCat_Log.txt").exists())
+            self.assertTrue((sd / "runs" / rid / "stdout.txt").exists())
+            self.assertTrue((sd / "runs" / rid / "stderr.txt").exists())
+        self.assertEqual(s["R1C1"]["mesh_status"], "created_valid")
+        self.assertEqual(s["R2C1"]["mesh_status"], "reuse_verified_unvalidated_executable")
+        self.assertIn("created:Domain_DEM.ASC.mod", s["R1C1"]["workdir_changes"])
+        self.assertFalse((wd / "CityCat_Log.txt").exists(), "log must be moved into the run folder")
+        rec = json.loads((wd / "citycat_runner_logs" / "mesh" / "current_mesh.json").read_text())
+        self.assertEqual(rec["status"], "valid")
+        self.assertEqual(sorted(f["name"] for f in rec["mesh_files"]), ["Domain_DEM.ASC.mod", "GreenAreas.txt.mod"])
+        # resource samples are of the launched process only and incremental
+        res = read_csv(sd / "resource_monitoring.csv")
+        self.assertEqual({r["run_id"] for r in res}, {"R1C1", "R2C1"})
+        self.assertTrue(all(r["free_ram_source"] for r in res))
+        self.assertIn("final_after_exit", {r["sample_status"] for r in res})
+        # inventory with original timestamps, validation for every expected output
+        inv = read_csv(sd / "output_inventory.csv")
+        self.assertEqual(len([r for r in inv if r["run_id"] == "R1C1"]), 5)  # 4 rsl + max depth
+        self.assertTrue(all(r["last_write_utc"] for r in inv))
+        val = read_csv(sd / "rsl_validation.csv")
+        self.assertEqual([r["output_index"] for r in val if r["run_id"] == "R1C1"], ["0", "1", "2", "3"])
+        obs = read_csv(sd / "output_observations.csv")
+        self.assertTrue(all(r["provenance"].startswith("estimate") for r in obs))
+        meta = json.loads((sd / "runs" / "R1C1" / "run_metadata.json").read_text())
+        self.assertEqual(meta["status"], "completed_validated")
+        self.assertIn("child_pid", meta)
+        smeta = json.loads((sd / "session_metadata.json").read_text())
+        self.assertEqual(smeta["status"], "completed")
+        self.assertEqual(len(smeta["executable"]["sha256"]), 64)
+        self.assertGreaterEqual(smeta["host"]["logical_processors_env"], 1)
+        self.assertTrue(smeta["host"]["total_physical_memory_bytes"])
+        self.assertFalse((wd / ".citycat_runner.lock").exists())
+        reg = read_csv(wd / "citycat_runner_logs" / "run_registry.csv")
+        self.assertEqual([r["run_status"] for r in reg], ["completed_validated"] * 2)
+        # analyser consumes the session
+        acp.analyse_session(sd)
+        perf = {r["run_id"]: r for r in read_csv(sd / "analysis" / "performance_summary.csv")}
+        self.assertEqual(perf["R1C1"]["logged_outputs"], "4")
+        self.assertEqual(perf["R1C1"]["mesh_phase_label"], "mesh_creation")
+        self.assertGreaterEqual(float(perf["R1C1"]["initialization_total_s"]), 0)
+
+    def test_variable_output_frequency(self):
+        wd = make_workdir(self.root, rainfalls=(1,), configs={2: (450, 90)})
+        m = write_manifest(wd, [{"rainfall_id": 1, "config_id": 2, "mesh_mode": "none"}])
+        self.assertRun(run_runner(m), 0)
+        sd = sessions(wd)[-1]
+        s = summary(sd)["R1C2"]
+        self.assertEqual(s["expected_outputs"], "6")
+        self.assertEqual(s["run_status"], "completed_validated")
+        names = [r["file_name"] for r in read_csv(sd / "rsl_validation.csv")]
+        self.assertIn("R1_C2_T1_1.5min.rsl", names)
+
+    def test_runtime_not_multiple_of_frequency(self):
+        wd = make_workdir(self.root, rainfalls=(1,), configs={1: (1000, 300)})
+        m = write_manifest(wd, [{"rainfall_id": 1, "config_id": 1, "mesh_mode": "none"}])
+        p = run_runner(m)
+        self.assertRun(p, 0)
+        s = summary(sessions(wd)[-1])["R1C1"]
+        self.assertEqual(s["expected_outputs"], "4")
+        self.assertIn("not a multiple", s["message"])
+
+    def test_flat_layout(self):
+        wd = make_workdir(self.root, rainfalls=(1,))
+        m = write_manifest(wd, [{"rainfall_id": 1, "config_id": 1, "mesh_mode": "none"}], {"default": {"layout": "flat"}})
+        self.assertRun(run_runner(m), 0)
+        s = summary(sessions(wd)[-1])["R1C1"]
+        self.assertEqual(s["output_layout"], "flat")
+        self.assertEqual(s["run_status"], "completed_validated")
+
+    def test_quick_validation_level(self):
+        wd = make_workdir(self.root, rainfalls=(1,))
+        m = write_manifest(wd, [{"rainfall_id": 1, "config_id": 1, "mesh_mode": "none"}], rsl_validation_level="quick")
+        self.assertRun(run_runner(m), 0)
+        s = summary(sessions(wd)[-1])["R1C1"]
+        self.assertEqual(s["hydro_qc_status"], "pass_sampled_rows_only")
+        self.assertEqual(s["rsl_data_rows"], "")
+
+    def test_validate_only_launches_nothing(self):
+        wd = make_workdir(self.root, rainfalls=(1,))
+        m = write_manifest(wd, [{"rainfall_id": 1, "config_id": 1, "mesh_mode": "create"}])
+        p = run_runner(m, "-ValidateOnly")
+        self.assertRun(p, 0)
+        self.assertIn("planned: mock_citycat.py -r 1 -c 1 -cmesh", p.stdout)
+        self.assertFalse((wd / "R1C1_SurfaceMaps").exists())
+        sd = sessions(wd)[-1]
+        self.assertTrue(sd.name.endswith("_validate"))
+        self.assertTrue((sd / "preflight_report.json").exists())
+
+    def test_backup_copies_logs_but_not_outputs(self):
+        wd = make_workdir(self.root, rainfalls=(1,))
+        dest = self.root / "backup"
+        dest.mkdir()
+        m = write_manifest(wd, [{"rainfall_id": 1, "config_id": 1, "mesh_mode": "none"}],
+                           backup={"enabled": True, "destination": str(dest)})
+        self.assertRun(run_runner(m), 0)
+        sd = sessions(wd)[-1]
+        copied = list((dest / "TEST" / sd.name).rglob("*"))
+        names = {p.name for p in copied}
+        self.assertIn("simulation_summary.csv", names)
+        self.assertIn("CityCat_Log.txt", names)
+        self.assertFalse([p for p in copied if p.suffix == ".rsl"])
+        self.assertTrue(json.loads((sd / "session_metadata.json").read_text())["backup_status"].startswith("ok"))
+
+    def test_backup_destination_unavailable_does_not_fail_run(self):
+        wd = make_workdir(self.root, rainfalls=(1,))
+        m = write_manifest(wd, [{"rainfall_id": 1, "config_id": 1, "mesh_mode": "none"}],
+                           backup={"enabled": True, "destination": str(self.root / "no_such_share")})
+        self.assertRun(run_runner(m), 0)
+        smeta = json.loads((sessions(wd)[-1] / "session_metadata.json").read_text())
+        self.assertTrue(smeta["backup_status"].startswith("destination_unavailable"))
+        self.assertFalse((self.root / "no_such_share").exists())
+
+
+class TestFailures(RunnerTestCase):
+    def test_failed_exit_code_stops_batch(self):
+        wd = make_workdir(self.root)
+        m = write_manifest(wd, [
+            {"rainfall_id": 1, "config_id": 1, "mesh_mode": "none"},
+            {"rainfall_id": 2, "config_id": 1, "mesh_mode": "none"},
+        ], {"R1": {"exit_code": 3}})
+        self.assertRun(run_runner(m), 1)
+        s = summary(sessions(wd)[-1])
+        self.assertEqual(s["R1C1"]["run_status"], "failed_exit_code")
+        self.assertEqual(s["R1C1"]["exit_code"], "3")
+        self.assertEqual(s["R1C1"]["output_status"], "complete")  # outputs exist but the run is not a success
+        self.assertEqual(s["R2C1"]["run_status"], "not_run_stopped_after_failure")
+
+    def test_continue_policy_runs_remaining(self):
+        wd = make_workdir(self.root)
+        m = write_manifest(wd, [
+            {"rainfall_id": 1, "config_id": 1, "mesh_mode": "none"},
+            {"rainfall_id": 2, "config_id": 1, "mesh_mode": "none"},
+        ], {"R1": {"exit_code": 3}}, on_failure="continue")
+        self.assertRun(run_runner(m), 1)
+        s = summary(sessions(wd)[-1])
+        self.assertEqual(s["R2C1"]["run_status"], "completed_validated")
+
+    def test_missing_output_timestep(self):
+        wd = make_workdir(self.root, rainfalls=(1,))
+        m = write_manifest(wd, [{"rainfall_id": 1, "config_id": 1, "mesh_mode": "none"}], {"default": {"skip_indices": [2]}})
+        self.assertRun(run_runner(m), 1)
+        s = summary(sessions(wd)[-1])["R1C1"]
+        self.assertEqual(s["execution_status"], "success")
+        self.assertEqual(s["run_status"], "completed_outputs_incomplete")
+        self.assertEqual(s["missing_output_indices"], "2")
+
+    def test_crash_after_two_outputs(self):
+        wd = make_workdir(self.root, rainfalls=(1,))
+        m = write_manifest(wd, [{"rainfall_id": 1, "config_id": 1, "mesh_mode": "none"}],
+                           {"default": {"outputs_to_write": 2, "exit_code": -1073741819}})
+        self.assertRun(run_runner(m), 1)
+        s = summary(sessions(wd)[-1])["R1C1"]
+        self.assertEqual(s["run_status"], "failed_exit_code")
+        self.assertEqual(s["output_status"], "incomplete")
+        self.assertEqual(s["missing_output_indices"], "2;3")
+
+    def test_wrong_header_timestamp_is_invalid(self):
+        wd = make_workdir(self.root, rainfalls=(1,))
+        m = write_manifest(wd, [{"rainfall_id": 1, "config_id": 1, "mesh_mode": "none"}], {"default": {"wrong_header_time_index": 1}})
+        self.assertRun(run_runner(m), 1)
+        sd = sessions(wd)[-1]
+        s = summary(sd)["R1C1"]
+        self.assertEqual(s["run_status"], "completed_outputs_invalid")
+        self.assertEqual(s["invalid_output_indices"], "1")
+        v = [r for r in read_csv(sd / "rsl_validation.csv") if r["output_index"] == "1"][0]
+        self.assertEqual(v["time_ok"], "false")
+
+    def test_empty_result_file_is_invalid(self):
+        wd = make_workdir(self.root, rainfalls=(1,))
+        m = write_manifest(wd, [{"rainfall_id": 1, "config_id": 1, "mesh_mode": "none"}], {"default": {"empty_index": 3}})
+        self.assertRun(run_runner(m), 1)
+        s = summary(sessions(wd)[-1])["R1C1"]
+        self.assertEqual(s["run_status"], "completed_outputs_invalid")
+        self.assertEqual(s["rsl_data_rows"], "inconsistent")
+
+    def test_nonfinite_values_fail_qc_not_execution(self):
+        wd = make_workdir(self.root, rainfalls=(1,))
+        m = write_manifest(wd, [{"rainfall_id": 1, "config_id": 1, "mesh_mode": "none"}], {"default": {"nan_at_index": 2}})
+        self.assertRun(run_runner(m), 1)
+        s = summary(sessions(wd)[-1])["R1C1"]
+        self.assertEqual(s["execution_status"], "success")
+        self.assertEqual(s["output_status"], "complete")
+        self.assertEqual(s["hydro_qc_status"], "fail_nonfinite_values")
+        self.assertEqual(s["run_status"], "completed_qc_failed")
+
+    def test_timeout_kills_only_launched_process(self):
+        wd = make_workdir(self.root, rainfalls=(1,))
+        m = write_manifest(wd, [{"rainfall_id": 1, "config_id": 1, "mesh_mode": "none", "max_runtime_seconds": 2}],
+                           {"default": {"hang_seconds": 60}})
+        t = time.monotonic()
+        self.assertRun(run_runner(m), 1)
+        self.assertLess(time.monotonic() - t, 40)
+        sd = sessions(wd)[-1]
+        s = summary(sd)["R1C1"]
+        self.assertEqual(s["run_status"], "timeout_killed")
+        self.assertEqual(s["output_status"], "none_found")
+        pid = json.loads((sd / "runs" / "R1C1" / "run_metadata.json").read_text())["child_pid"]
+        self.assertFalse(pid_alive(pid))
+
+    def test_launch_failure_is_recorded(self):
+        wd = make_workdir(self.root, rainfalls=(1,))
+        not_exec = self.root / "not_executable.py"
+        shutil.copy(MOCK, not_exec)
+        os.chmod(not_exec, 0o644)
+        # a non-executable script without launcher cannot be started
+        m = write_manifest(wd, [{"rainfall_id": 1, "config_id": 1, "mesh_mode": "none"}], launcher="", executable=str(not_exec))
+        p = run_runner(m)
+        s = summary(sessions(wd)[-1])["R1C1"]
+        if s["run_status"] == "launch_failed":
+            self.assertRun(p, 1)
+            self.assertEqual(s["exit_code_source"], "not_launched")
+        else:  # some platforms run .py files through file association
+            self.skipTest(f"platform launched the script directly ({s['run_status']})")
+
+
+class TestSafeguards(RunnerTestCase):
+    def test_duplicate_run_ids_rejected(self):
+        wd = make_workdir(self.root)
+        m = write_manifest(wd, [
+            {"run_id": "A", "rainfall_id": 1, "config_id": 1, "mesh_mode": "none"},
+            {"run_id": "A", "rainfall_id": 2, "config_id": 1, "mesh_mode": "none"},
+        ])
+        p = run_runner(m)
+        self.assertRun(p, 2)
+        self.assertIn("duplicate run_id 'A'", p.stdout)
+        self.assertEqual(sessions(wd), [])
+        self.assertFalse(list(wd.glob("R*C*_SurfaceMaps")))
+
+    def test_duplicate_rainfall_config_pair_rejected(self):
+        wd = make_workdir(self.root)
+        m = write_manifest(wd, [
+            {"run_id": "A", "rainfall_id": 1, "config_id": 1, "mesh_mode": "none"},
+            {"run_id": "B", "rainfall_id": 1, "config_id": 1, "mesh_mode": "none"},
+        ])
+        p = run_runner(m)
+        self.assertRun(p, 2)
+        self.assertIn("appears more than once", p.stdout)
+
+    def test_missing_input_aborts_before_launch(self):
+        wd = make_workdir(self.root, rainfalls=(1,))
+        (wd / "GreenAreas.txt").unlink()
+        m = write_manifest(wd, [{"rainfall_id": 1, "config_id": 1, "mesh_mode": "none"}])
+        p = run_runner(m)
+        self.assertRun(p, 2)
+        self.assertEqual(summary(sessions(wd)[-1])["R1C1"]["run_status"], "not_run_preflight_failed")
+        self.assertFalse((wd / "R1C1_SurfaceMaps").exists())
+
+    def test_executable_hash_enforced(self):
+        wd = make_workdir(self.root, rainfalls=(1,))
+        m = write_manifest(wd, [{"rainfall_id": 1, "config_id": 1, "mesh_mode": "none"}], expected_executable_sha256="0" * 64)
+        p = run_runner(m)
+        self.assertRun(p, 2)
+        self.assertIn("does not match expected_executable_sha256", p.stdout)
+
+    def test_existing_outputs_never_overwritten(self):
+        wd = make_workdir(self.root, rainfalls=(1,))
+        m = write_manifest(wd, [{"rainfall_id": 1, "config_id": 1, "mesh_mode": "none"}])
+        self.assertRun(run_runner(m), 0)
+        f = wd / "R1C1_SurfaceMaps" / "R1_C1_T3_15min.rsl"
+        before = (f.stat().st_mtime_ns, f.read_bytes())
+        time.sleep(1.1)
+        self.assertRun(run_runner(m), 0)
+        s = summary(sessions(wd)[-1])["R1C1"]
+        self.assertEqual(s["run_status"], "skipped_existing_outputs")
+        self.assertEqual((f.stat().st_mtime_ns, f.read_bytes()), before)
+
+    def test_stale_log_is_quarantined_not_attributed(self):
+        wd = make_workdir(self.root, rainfalls=(1,))
+        (wd / "CityCat_Log.txt").write_text("Started writing file R9_C1_T0_0min.rsl at 2026-01-01 00:00:00\r\n")
+        m = write_manifest(wd, [{"rainfall_id": 1, "config_id": 1, "mesh_mode": "none"}], {"default": {"write_log": False}})
+        self.assertRun(run_runner(m), 0)
+        sd = sessions(wd)[-1]
+        s = summary(sd)["R1C1"]
+        self.assertEqual(s["citycat_log_status"], "missing")
+        self.assertIn("CityCAT log status: missing", s["message"])
+        self.assertFalse((sd / "runs" / "R1C1" / "CityCat_Log.txt").exists())
+        stale = list((wd / "citycat_runner_logs" / "stale_logs").iterdir())
+        self.assertEqual(len(stale), 1)
+        self.assertIn("R9_C1", stale[0].read_text())
+
+    def test_reuse_without_mesh_rejected_in_preflight(self):
+        wd = make_workdir(self.root, rainfalls=(1,))
+        m = write_manifest(wd, [{"rainfall_id": 1, "config_id": 1, "mesh_mode": "reuse"}])
+        p = run_runner(m)
+        self.assertRun(p, 2)
+        self.assertIn("no mesh record exists", p.stdout)
+
+    def test_reuse_requires_validation_for_executable(self):
+        wd = make_workdir(self.root, rainfalls=(1, 2))
+        runs = [{"rainfall_id": 1, "config_id": 1, "mesh_mode": "create"}, {"rainfall_id": 2, "config_id": 1, "mesh_mode": "reuse"}]
+        m = write_manifest(wd, runs, mesh={})
+        p = run_runner(m)
+        self.assertRun(p, 2)
+        self.assertIn("not validated for this executable", p.stdout)
+        sha = __import__("hashlib").sha256(MOCK.read_bytes()).hexdigest()
+        m = write_manifest(wd, runs, mesh={"reuse_validated_for_executable_sha256": [sha.upper()]})
+        self.assertRun(run_runner(m), 0)
+        self.assertEqual(summary(sessions(wd)[-1])["R2C1"]["mesh_status"], "reuse_verified")
+
+    def test_reuse_blocked_when_inputs_changed(self):
+        wd = make_workdir(self.root, rainfalls=(1, 2, 3))
+        m = write_manifest(wd, [{"rainfall_id": 1, "config_id": 1, "mesh_mode": "create"}])
+        self.assertRun(run_runner(m), 0)
+        dem = wd / "Domain_DEM.asc"
+        dem.write_text(dem.read_text().replace("10.000", "11.000", 1))
+        m = write_manifest(wd, [{"rainfall_id": 2, "config_id": 1, "mesh_mode": "reuse"}])
+        self.assertRun(run_runner(m), 1)
+        s = summary(sessions(wd)[-1])["R2C1"]
+        self.assertEqual(s["run_status"], "blocked_mesh_incompatible")
+        self.assertIn("input 'dem' differs", s["message"])
+        self.assertIn("newer than mesh file", s["message"])
+        self.assertFalse((wd / "R2C1_SurfaceMaps").exists())
+
+    def test_reuse_blocked_when_buildings_algorithm_changed(self):
+        wd = make_workdir(self.root, rainfalls=(1, 2))
+        m = write_manifest(wd, [{"rainfall_id": 1, "config_id": 1, "mesh_mode": "create"}])
+        self.assertRun(run_runner(m), 0)
+        cfg = wd / "CityCat_Config_1.txt"
+        cfg.write_text(cfg.read_text().replace("<BuildingsAlgorithm>1<", "<BuildingsAlgorithm>0<"))
+        m = write_manifest(wd, [{"rainfall_id": 2, "config_id": 1, "mesh_mode": "reuse"}])
+        self.assertRun(run_runner(m), 1)
+        s = summary(sessions(wd)[-1])["R2C1"]
+        self.assertEqual(s["run_status"], "blocked_mesh_incompatible")
+        self.assertIn("BuildingsAlgorithm", s["message"])
+
+    def test_reuse_blocked_when_mesh_file_altered(self):
+        wd = make_workdir(self.root, rainfalls=(1, 2))
+        m = write_manifest(wd, [{"rainfall_id": 1, "config_id": 1, "mesh_mode": "create"}])
+        self.assertRun(run_runner(m), 0)
+        (wd / "GreenAreas.txt.mod").write_text("tampered\r\n")
+        m = write_manifest(wd, [{"rainfall_id": 2, "config_id": 1, "mesh_mode": "reuse"}])
+        self.assertRun(run_runner(m), 1)
+        s = summary(sessions(wd)[-1])["R2C1"]
+        self.assertEqual(s["run_status"], "blocked_mesh_incompatible")
+        self.assertIn("GreenAreas.txt.mod", s["message"])
+
+    def test_create_without_detectable_mesh_blocks_reuse(self):
+        wd = make_workdir(self.root, rainfalls=(1, 2))
+        m = write_manifest(wd, [
+            {"rainfall_id": 1, "config_id": 1, "mesh_mode": "create"},
+            {"rainfall_id": 2, "config_id": 1, "mesh_mode": "reuse"},
+        ], {"default": {"mesh_files": [], "require_mesh_on_rmesh": False}})
+        self.assertRun(run_runner(m), 1)
+        s = summary(sessions(wd)[-1])
+        self.assertEqual(s["R1C1"]["mesh_status"], "created_no_mesh_files_detected")
+        self.assertEqual(s["R2C1"]["run_status"], "blocked_mesh_unavailable")
+
+    def test_explicit_mesh_files_with_grid_check(self):
+        wd = make_workdir(self.root, rainfalls=(1,))
+        (wd / "Domain_DEM.ASC.mod").write_text("ncols 21\nnrows 20\nxllcorner 446340\nyllcorner 129215\ncellsize 5\nNODATA_value -9999\n")
+        (wd / "GreenAreas.txt.mod").write_text("1\n")
+        mesh = {"source": "explicit_files", "explicit_mesh_files": ["Domain_DEM.ASC.mod", "GreenAreas.txt.mod"], "allow_unvalidated_reuse": True}
+        m = write_manifest(wd, [{"rainfall_id": 1, "config_id": 1, "mesh_mode": "reuse"}], mesh=mesh)
+        self.assertRun(run_runner(m), 1)
+        s = summary(sessions(wd)[-1])["R1C1"]
+        self.assertEqual(s["run_status"], "blocked_mesh_incompatible")
+        self.assertIn("grid ncols differs", s["message"])
+        (wd / "Domain_DEM.ASC.mod").write_text("ncols 20\nnrows 20\nxllcorner 446340\nyllcorner 129215\ncellsize 5\nNODATA_value -9999\n")
+        self.assertRun(run_runner(m), 0)
+        self.assertEqual(summary(sessions(wd)[-1])["R1C1"]["mesh_status"], "reuse_explicit_files_checked_unvalidated_executable")
+
+    def test_concurrent_runner_refused(self):
+        wd = make_workdir(self.root, rainfalls=(1, 2))
+        m1 = write_manifest(wd, [{"rainfall_id": 1, "config_id": 1, "mesh_mode": "none"}], {"default": {"seconds_per_output": 2.0}})
+        first = subprocess.Popen(pwsh_cmd(m1), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        try:
+            lock = wd / ".citycat_runner.lock"
+            deadline = time.monotonic() + 30
+            while not lock.exists() and time.monotonic() < deadline:
+                time.sleep(0.1)
+            self.assertTrue(lock.exists())
+            m2 = self.root / "manifest2.json"
+            d = json.loads(m1.read_text())
+            d["runs"] = [{"rainfall_id": 2, "config_id": 1, "mesh_mode": "none"}]
+            m2.write_text(json.dumps(d))
+            p2 = run_runner(m2)
+            self.assertRun(p2, 2)
+            self.assertIn("locked by another runner", p2.stdout)
+            self.assertFalse((wd / "R2C1_SurfaceMaps").exists())
+        finally:
+            out, _ = first.communicate(timeout=120)
+        self.assertEqual(first.returncode, 0, out)
+
+    @unittest.skipIf(os.name == "nt", "POSIX signals")
+    def test_interrupted_runner_records_status_and_stops_child(self):
+        wd = make_workdir(self.root, rainfalls=(1,))
+        m = write_manifest(wd, [{"rainfall_id": 1, "config_id": 1, "mesh_mode": "none"}], {"default": {"hang_seconds": 60}})
+        proc = subprocess.Popen(pwsh_cmd(m), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        meta_path = None
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            ss = sessions(wd)
+            if ss:
+                cand = ss[-1] / "runs" / "R1C1" / "run_metadata.json"
+                if cand.exists() and "child_pid" in cand.read_text():
+                    meta_path = cand
+                    break
+            time.sleep(0.2)
+        self.assertIsNotNone(meta_path)
+        child = json.loads(meta_path.read_text())["child_pid"]
+        proc.send_signal(signal.SIGINT)
+        out, _ = proc.communicate(timeout=60)
+        sd = meta_path.parent.parent.parent
+        rows = summary(sd) if (sd / "simulation_summary.csv").exists() else {}
+        if "R1C1" not in rows:
+            os.kill(child, signal.SIGKILL) if pid_alive(child) else None
+            self.fail(f"no summary row after SIGINT (exit {proc.returncode}); output:\n{out}")
+        self.assertEqual(rows["R1C1"]["run_status"], "interrupted")
+        self.assertEqual(proc.returncode, 3, out)
+        time.sleep(0.5)
+        self.assertFalse(pid_alive(child))
+        self.assertFalse((wd / ".citycat_runner.lock").exists())
+        self.assertEqual(json.loads((sd / "session_metadata.json").read_text())["status"], "interrupted")
+
+    @unittest.skipIf(os.name == "nt", "POSIX signals")
+    def test_killed_runner_leaves_reconstructable_state(self):
+        wd = make_workdir(self.root, rainfalls=(1, 2))
+        m = write_manifest(wd, [{"rainfall_id": 1, "config_id": 1, "mesh_mode": "none"}], {"default": {"hang_seconds": 60}})
+        proc = subprocess.Popen(pwsh_cmd(m), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        meta_path = None
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            ss = sessions(wd)
+            if ss:
+                cand = ss[-1] / "runs" / "R1C1" / "run_metadata.json"
+                if cand.exists() and "child_pid" in cand.read_text():
+                    meta_path = cand
+                    break
+            time.sleep(0.2)
+        self.assertIsNotNone(meta_path)
+        child = json.loads(meta_path.read_text())["child_pid"]
+        res_csv = meta_path.parent.parent.parent / "resource_monitoring.csv"
+        while time.monotonic() < deadline and not (res_csv.exists() and len(res_csv.read_text().splitlines()) >= 2):
+            time.sleep(0.1)
+        proc.kill()
+        proc.communicate(timeout=30)
+        os.kill(child, signal.SIGKILL)  # the orphaned mock; a hard kill gives the runner no chance
+        sd = meta_path.parent.parent.parent
+        self.assertTrue((sd / "resource_monitoring.csv").exists(), "samples are written incrementally")
+        acp.analyse_session(sd)
+        perf = {r["run_id"]: r for r in read_csv(sd / "analysis" / "performance_summary.csv")}
+        self.assertEqual(perf["R1C1"]["run_status"], "incomplete_unknown_runner_terminated")
+        # the next runner recovers the stale lock and records that it did
+        (wd / "mock_behaviour.json").unlink()
+        m2 = write_manifest(wd, [{"rainfall_id": 2, "config_id": 1, "mesh_mode": "none"}])
+        self.assertRun(run_runner(m2), 0)
+        smeta = json.loads((sessions(wd)[-1] / "session_metadata.json").read_text())
+        self.assertTrue(any("stale lock" in w for w in smeta["preflight"]["warnings"]))
+
+
+class TestSchemaConsistency(RunnerTestCase):
+    def test_summary_schema_identical_for_all_statuses(self):
+        wd = make_workdir(self.root, rainfalls=(1, 2, 3))
+        m = write_manifest(wd, [
+            {"rainfall_id": 1, "config_id": 1, "mesh_mode": "none"},
+            {"rainfall_id": 2, "config_id": 1, "mesh_mode": "none"},
+            {"rainfall_id": 3, "config_id": 1, "mesh_mode": "none"},
+        ], {"R2": {"exit_code": 4}}, on_failure="continue")
+        self.assertRun(run_runner(m), 1)
+        m = write_manifest(wd, [{"rainfall_id": 1, "config_id": 1, "mesh_mode": "none"}])
+        self.assertRun(run_runner(m), 0)  # skipped
+        h = [header(sd / "simulation_summary.csv") for sd in sessions(wd)]
+        self.assertEqual(h[0], h[1])
+        for sd in sessions(wd):
+            with open(sd / "simulation_summary.csv", newline="") as fh:
+                rows = list(csv.reader(fh))
+            self.assertTrue(all(len(r) == len(rows[0]) for r in rows))
+        for name in ("resource_monitoring.csv", "output_inventory.csv", "rsl_validation.csv", "output_observations.csv"):
+            self.assertTrue(header(sessions(wd)[0] / name))
+
+
+if __name__ == "__main__":
+    unittest.main()

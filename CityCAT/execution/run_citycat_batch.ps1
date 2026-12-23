@@ -1,0 +1,1709 @@
+#Requires -Version 5.1
+<#
+.SYNOPSIS
+    Sequential CityCAT batch runner with process-level performance monitoring.
+
+.DESCRIPTION
+    Reads a JSON run manifest, verifies every input, then runs CityCAT once per
+    manifest entry, one process at a time, in a locked working directory.
+    For every run it records:
+
+      * the real process exit code,
+      * wall-clock time from a monotonic System.Diagnostics.Stopwatch,
+      * CPU time, working set, peak working set and private memory of the
+        launched process only (by process handle, never by name),
+      * system free RAM,
+      * the CityCAT log, stdout and stderr of that run,
+      * an inventory of the output files with original filesystem timestamps,
+      * validation of every expected RSL file (header, timestamp, rows,
+        non-finite values).
+
+    Execution success (exit code), output completeness and hydrodynamic QC are
+    reported as separate fields. A run is only "completed_validated" when all
+    three pass.
+
+    Windows PowerShell 5.1 is the target. The script avoids PowerShell 7-only
+    syntax. See README.md for which parts have been tested where.
+
+.PARAMETER Manifest
+    Path to the JSON run manifest (see run_manifest.example.json).
+
+.PARAMETER ValidateOnly
+    Run all pre-flight checks and print the planned commands without starting
+    CityCAT. Writes a preflight_report.json.
+
+.PARAMETER RunIds
+    Optional subset of manifest run_id values to execute.
+
+.EXAMPLE
+    powershell.exe -NoProfile -ExecutionPolicy Bypass -File run_citycat_batch.ps1 -Manifest run_manifest.json -ValidateOnly
+
+.NOTES
+    Exit codes: 0 all requested runs validated or skipped because already done;
+                1 at least one run failed, was incomplete or was not run;
+                2 manifest, pre-flight or lock error (nothing launched);
+                3 interrupted.
+#>
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory = $true)][string]$Manifest,
+    [switch]$ValidateOnly,
+    [string[]]$RunIds
+)
+
+Set-StrictMode -Version 2.0
+$ErrorActionPreference = 'Stop'
+
+$script:RunnerVersion = '1.0.0'
+$script:Inv = [System.Globalization.CultureInfo]::InvariantCulture
+$script:Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+$script:IsWin = ($PSVersionTable.PSEdition -ne 'Core')
+if (-not $script:IsWin) {
+    $v = Get-Variable -Name IsWindows -ErrorAction SilentlyContinue
+    if ($null -ne $v -and $v.Value) { $script:IsWin = $true }
+}
+$script:EventLog = $null
+$script:LockStream = $null
+$script:Interrupted = $false
+
+# ---------------------------------------------------------------------------
+# CSV schemas (fixed column order; every row has every column)
+# ---------------------------------------------------------------------------
+$script:SummaryColumns = @(
+    'session_id', 'experiment_id', 'run_id', 'rainfall_id', 'config_id', 'mesh_mode',
+    'command_line', 'run_status', 'execution_status', 'output_status', 'hydro_qc_status',
+    'exit_code', 'exit_code_source',
+    'launch_local', 'launch_utc', 'end_local', 'end_utc',
+    'wall_clock_s', 'wall_clock_source',
+    'cpu_total_s', 'cpu_user_s', 'cpu_kernel_s', 'cpu_time_source',
+    'mean_cpu_cores_used',
+    'peak_working_set_bytes', 'peak_working_set_source',
+    'peak_private_bytes', 'peak_private_source',
+    'max_sampled_working_set_bytes', 'max_sampled_private_bytes',
+    'min_system_free_ram_bytes', 'n_resource_samples', 'n_failed_samples', 'monitor_interval_s',
+    'simulation_runtime_s', 'output_frequency_s', 'expected_outputs', 'found_outputs', 'valid_outputs',
+    'missing_output_indices', 'invalid_output_indices', 'nonfinite_output_indices',
+    'output_layout', 'output_directory', 'total_output_bytes', 'rsl_data_rows', 'validation_level',
+    'citycat_log_status', 'mesh_status', 'workdir_changes', 'message'
+)
+$script:ResourceColumns = @(
+    'session_id', 'run_id', 'sample_index', 'sample_utc', 'elapsed_s', 'sample_status',
+    'cpu_total_s', 'cpu_user_s', 'cpu_kernel_s',
+    'working_set_bytes', 'peak_working_set_bytes', 'private_bytes',
+    'thread_count', 'handle_count', 'system_free_ram_bytes', 'free_ram_source', 'note'
+)
+$script:InventoryColumns = @(
+    'session_id', 'run_id', 'file_name', 'relative_path', 'kind', 'output_index', 'sim_time_s',
+    'size_bytes', 'last_write_utc', 'last_write_local', 'creation_utc'
+)
+$script:ValidationColumns = @(
+    'session_id', 'run_id', 'output_index', 'expected_time_s', 'file_name', 'present',
+    'size_bytes', 'header_ok', 'header_time_s', 'time_ok', 'name_minutes_ok',
+    'first_row_ok', 'last_row_ok', 'data_rows', 'rows_consistent', 'nonfinite_found',
+    'validation_level', 'valid', 'errors'
+)
+$script:ObservationColumns = @(
+    'session_id', 'run_id', 'file_name', 'first_seen_utc', 'first_seen_elapsed_s',
+    'last_size_change_utc', 'last_size_change_elapsed_s', 'last_seen_size_bytes',
+    'poll_interval_s', 'provenance'
+)
+$script:RegistryColumns = @(
+    'recorded_utc', 'session_id', 'experiment_id', 'run_id', 'rainfall_id', 'config_id',
+    'run_status', 'output_directory'
+)
+
+# ---------------------------------------------------------------------------
+# Generic helpers
+# ---------------------------------------------------------------------------
+function Get-Prop {
+    param($Object, [string]$Name, $Default = $null)
+    if ($null -eq $Object) { return $Default }
+    if ($Object -is [System.Collections.IDictionary]) {
+        if ($Object.Contains($Name)) { return $Object[$Name] }
+        return $Default
+    }
+    $p = $Object.PSObject.Properties[$Name]
+    if ($null -eq $p) { return $Default }
+    return $p.Value
+}
+
+function Format-Value {
+    param($Value)
+    if ($null -eq $Value) { return '' }
+    if ($Value -is [double] -or $Value -is [single] -or $Value -is [decimal]) {
+        if ([double]::IsNaN([double]$Value)) { return '' }
+        return ([double]$Value).ToString('0.######', $script:Inv)
+    }
+    if ($Value -is [datetime]) { return $Value.ToString('o', $script:Inv) }
+    if ($Value -is [bool]) { if ($Value) { return 'true' } else { return 'false' } }
+    if ($Value -is [System.Array]) { return (($Value | ForEach-Object { Format-Value $_ }) -join ';') }
+    return [System.Convert]::ToString($Value, $script:Inv)
+}
+
+function ConvertTo-CsvField {
+    param([string]$Text)
+    if ($null -eq $Text) { return '' }
+    if ($Text.IndexOfAny([char[]]@(',', '"', "`r", "`n")) -ge 0) {
+        return '"' + $Text.Replace('"', '""') + '"'
+    }
+    return $Text
+}
+
+function Add-CsvRow {
+    <# Appends one row; writes the header if the file is new and refuses to
+       append to a file whose header differs (schema consistency). #>
+    param([string]$Path, [string[]]$Columns, $Row)
+    $header = ($Columns | ForEach-Object { ConvertTo-CsvField $_ }) -join ','
+    if (Test-Path -LiteralPath $Path) {
+        $sr = New-Object System.IO.StreamReader($Path)
+        try { $existing = $sr.ReadLine() } finally { $sr.Dispose() }
+        if ($existing -ne $header) { throw "CSV schema mismatch in $Path" }
+    } else {
+        [System.IO.File]::AppendAllText($Path, $header + "`r`n", $script:Utf8NoBom)
+    }
+    $cells = foreach ($c in $Columns) { ConvertTo-CsvField (Format-Value (Get-Prop $Row $c)) }
+    [System.IO.File]::AppendAllText($Path, ($cells -join ',') + "`r`n", $script:Utf8NoBom)
+}
+
+function Write-JsonFile {
+    param([string]$Path, $Object)
+    $json = $Object | ConvertTo-Json -Depth 12
+    $tmp = $Path + '.tmp'
+    [System.IO.File]::WriteAllText($tmp, $json, $script:Utf8NoBom)
+    Move-Item -LiteralPath $tmp -Destination $Path -Force
+}
+
+function Write-RunnerEvent {
+    param([string]$Message, [string]$Level = 'INFO')
+    $line = '{0} [{1}] {2}' -f (Get-Date).ToString('yyyy-MM-dd HH:mm:ss', $script:Inv), $Level, $Message
+    Write-Host $line
+    if ($script:EventLog) { [System.IO.File]::AppendAllText($script:EventLog, $line + "`r`n", $script:Utf8NoBom) }
+}
+
+function Get-Sha256 {
+    param([string]$Path)
+    return (Get-FileHash -Algorithm SHA256 -LiteralPath $Path).Hash.ToLowerInvariant()
+}
+
+function Resolve-FullPath {
+    param([string]$Path, [string]$Base)
+    if ([System.IO.Path]::IsPathRooted($Path)) { return [System.IO.Path]::GetFullPath($Path) }
+    return [System.IO.Path]::GetFullPath([System.IO.Path]::Combine($Base, $Path))
+}
+
+function Get-UtcOffsetMinutes {
+    param([datetime]$Local)
+    return [int][System.TimeZoneInfo]::Local.GetUtcOffset($Local).TotalMinutes
+}
+
+function Join-ProcessArguments {
+    param([string[]]$Items)
+    $quoted = foreach ($i in $Items) {
+        if ($i -match '[\s"]') { '"' + ($i -replace '"', '\"') + '"' } else { $i }
+    }
+    return ($quoted -join ' ')
+}
+
+function ConvertTo-Double {
+    param([string]$Text)
+    $d = 0.0
+    $ok = [double]::TryParse($Text, [System.Globalization.NumberStyles]::Float, $script:Inv, [ref]$d)
+    if ($ok) { return $d }
+    return $null
+}
+
+# ---------------------------------------------------------------------------
+# Host information and system memory
+# ---------------------------------------------------------------------------
+function Get-HostInfo {
+    $info = [ordered]@{
+        hostname                     = [System.Environment]::MachineName
+        user                         = [System.Environment]::UserName
+        logical_processors_env       = [System.Environment]::ProcessorCount
+        logical_processors_cim       = $null
+        physical_cores               = $null
+        processor_names              = @()
+        processor_max_clock_mhz      = $null
+        total_physical_memory_bytes  = $null
+        total_memory_source          = 'unavailable'
+        os                           = [System.Environment]::OSVersion.VersionString
+        os_caption                   = $null
+        manufacturer_model           = $null
+        powershell_version           = $PSVersionTable.PSVersion.ToString()
+        powershell_edition           = [string](Get-Prop $PSVersionTable 'PSEdition' 'Desktop')
+        clr_version                  = [System.Environment]::Version.ToString()
+        is_64bit_process             = [System.Environment]::Is64BitProcess
+        timezone_id                  = [System.TimeZoneInfo]::Local.Id
+        utc_offset_minutes_at_start  = Get-UtcOffsetMinutes (Get-Date)
+        notes                        = @()
+    }
+    if ($script:IsWin) {
+        try {
+            $cs = Get-CimInstance -ClassName Win32_ComputerSystem -ErrorAction Stop
+            $info.total_physical_memory_bytes = [int64]$cs.TotalPhysicalMemory
+            $info.total_memory_source = 'Win32_ComputerSystem.TotalPhysicalMemory'
+            $info.logical_processors_cim = [int]$cs.NumberOfLogicalProcessors
+            $info.manufacturer_model = ('{0} {1}' -f $cs.Manufacturer, $cs.Model)
+        } catch { $info.notes += "Win32_ComputerSystem unavailable: $($_.Exception.Message)" }
+        try {
+            $cpus = @(Get-CimInstance -ClassName Win32_Processor -ErrorAction Stop)
+            $info.processor_names = @($cpus | ForEach-Object { ([string]$_.Name).Trim() })
+            $info.physical_cores = [int](($cpus | Measure-Object -Property NumberOfCores -Sum).Sum)
+            $info.processor_max_clock_mhz = [int](($cpus | Measure-Object -Property MaxClockSpeed -Maximum).Maximum)
+        } catch { $info.notes += "Win32_Processor unavailable: $($_.Exception.Message)" }
+        try {
+            $os = Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction Stop
+            $info.os_caption = ('{0} {1} build {2}' -f $os.Caption, $os.Version, $os.BuildNumber)
+        } catch { $info.notes += "Win32_OperatingSystem unavailable: $($_.Exception.Message)" }
+    } else {
+        $info.notes += 'Non-Windows host: CIM queries skipped (test environment).'
+        if (Test-Path -LiteralPath '/proc/meminfo') {
+            $m = Select-String -LiteralPath '/proc/meminfo' -Pattern '^MemTotal:\s+(\d+)\s+kB' | Select-Object -First 1
+            if ($m) {
+                $info.total_physical_memory_bytes = [int64]$m.Matches[0].Groups[1].Value * 1024
+                $info.total_memory_source = '/proc/meminfo MemTotal'
+            }
+        }
+        if (Test-Path -LiteralPath '/proc/cpuinfo') {
+            $n = Select-String -LiteralPath '/proc/cpuinfo' -Pattern '^model name\s*:\s*(.+)$' | Select-Object -First 1
+            if ($n) { $info.processor_names = @($n.Matches[0].Groups[1].Value.Trim()) }
+        }
+    }
+    return $info
+}
+
+function Get-SystemFreeRam {
+    <# Returns @(bytes, source). bytes is $null when unavailable. #>
+    if ($script:IsWin) {
+        try {
+            $os = Get-CimInstance -ClassName Win32_OperatingSystem -Property FreePhysicalMemory -ErrorAction Stop
+            return @(([int64]$os.FreePhysicalMemory * 1024), 'Win32_OperatingSystem.FreePhysicalMemory')
+        } catch {
+            return @($null, "unavailable: $($_.Exception.Message)")
+        }
+    }
+    if (Test-Path -LiteralPath '/proc/meminfo') {
+        $m = Select-String -LiteralPath '/proc/meminfo' -Pattern '^MemAvailable:\s+(\d+)\s+kB' | Select-Object -First 1
+        if ($m) { return @(([int64]$m.Matches[0].Groups[1].Value * 1024), '/proc/meminfo MemAvailable') }
+    }
+    return @($null, 'unavailable')
+}
+
+$script:PsapiLoaded = $null
+function Get-ExitedProcessMemory {
+    <# Peak working set and peak commit (private) of a process handle, read
+       through psapi GetProcessMemoryInfo. Works after exit while the handle is
+       open. Windows only; returns $null elsewhere or on failure. #>
+    param($Process)
+    if (-not $script:IsWin) { return $null }
+    if ($null -eq $script:PsapiLoaded) {
+        try {
+            $sig = @'
+[StructLayout(LayoutKind.Sequential)]
+public struct PROCESS_MEMORY_COUNTERS {
+    public uint cb; public uint PageFaultCount;
+    public UIntPtr PeakWorkingSetSize; public UIntPtr WorkingSetSize;
+    public UIntPtr QuotaPeakPagedPoolUsage; public UIntPtr QuotaPagedPoolUsage;
+    public UIntPtr QuotaPeakNonPagedPoolUsage; public UIntPtr QuotaNonPagedPoolUsage;
+    public UIntPtr PagefileUsage; public UIntPtr PeakPagefileUsage;
+}
+[DllImport("psapi.dll", SetLastError = true)]
+public static extern bool GetProcessMemoryInfo(IntPtr hProcess, out PROCESS_MEMORY_COUNTERS counters, uint size);
+'@
+            Add-Type -Namespace CityCatRunner -Name Psapi -MemberDefinition $sig -ErrorAction Stop
+            $script:PsapiLoaded = $true
+        } catch { $script:PsapiLoaded = $false }
+    }
+    if (-not $script:PsapiLoaded) { return $null }
+    try {
+        $pmc = New-Object CityCatRunner.Psapi+PROCESS_MEMORY_COUNTERS
+        $pmc.cb = [uint32][System.Runtime.InteropServices.Marshal]::SizeOf($pmc)
+        $ok = [CityCatRunner.Psapi]::GetProcessMemoryInfo($Process.Handle, [ref]$pmc, $pmc.cb)
+        if (-not $ok) { return $null }
+        return @{ peak_ws = [int64]$pmc.PeakWorkingSetSize.ToUInt64(); peak_private = [int64]$pmc.PeakPagefileUsage.ToUInt64() }
+    } catch { return $null }
+}
+
+function Get-ProcessSample {
+    param($Process)
+    $s = [ordered]@{
+        sample_status = 'ok'; cpu_total_s = $null; cpu_user_s = $null; cpu_kernel_s = $null
+        working_set_bytes = $null; peak_working_set_bytes = $null; private_bytes = $null
+        thread_count = $null; handle_count = $null; note = ''
+    }
+    $errs = @()
+    try { $Process.Refresh() } catch { $errs += 'refresh' }
+    try { $s.cpu_total_s = $Process.TotalProcessorTime.TotalSeconds } catch { $errs += 'cpu_total' }
+    try { $s.cpu_user_s = $Process.UserProcessorTime.TotalSeconds } catch { $errs += 'cpu_user' }
+    try { $s.cpu_kernel_s = $Process.PrivilegedProcessorTime.TotalSeconds } catch { $errs += 'cpu_kernel' }
+    try { $s.working_set_bytes = $Process.WorkingSet64 } catch { $errs += 'working_set' }
+    try { $s.peak_working_set_bytes = $Process.PeakWorkingSet64 } catch { $errs += 'peak_working_set' }
+    try { $s.private_bytes = $Process.PrivateMemorySize64 } catch { $errs += 'private' }
+    try { $s.thread_count = $Process.Threads.Count } catch { $errs += 'threads' }
+    try { $s.handle_count = $Process.HandleCount } catch { $errs += 'handles' }
+    if ($errs.Count -gt 0) {
+        $s.note = 'unavailable: ' + ($errs -join ';')
+        if ($null -eq $s.working_set_bytes -and $null -eq $s.cpu_total_s) { $s.sample_status = 'failed' } else { $s.sample_status = 'partial' }
+    }
+    return $s
+}
+
+# ---------------------------------------------------------------------------
+# Input parsing and checks
+# ---------------------------------------------------------------------------
+function Read-AsciiGridHeader {
+    param([string]$Path)
+    $hdr = @{}
+    $sr = New-Object System.IO.StreamReader($Path)
+    try {
+        for ($i = 0; $i -lt 6; $i++) {
+            $line = $sr.ReadLine()
+            if ($null -eq $line) { break }
+            $parts = $line.Trim() -split '\s+'
+            if ($parts.Count -lt 2) { break }
+            $key = $parts[0].ToLowerInvariant()
+            if ($key -notin @('ncols', 'nrows', 'xllcorner', 'yllcorner', 'xllcenter', 'yllcenter', 'cellsize', 'nodata_value')) { break }
+            $hdr[$key] = ConvertTo-Double $parts[1]
+        }
+    } finally { $sr.Dispose() }
+    foreach ($k in @('ncols', 'nrows', 'cellsize')) {
+        if (-not $hdr.ContainsKey($k) -or $null -eq $hdr[$k]) { return $null }
+    }
+    return $hdr
+}
+
+function Read-CityCatConfig {
+    param([string]$Path)
+    $res = [ordered]@{ ok = $false; errors = @(); warnings = @(); runtime_s = $null; frequency_s = $null
+        buildings_algorithm = $null; rainfall_spatial = $null; init_wl_spatial = $null; create_max_depth = $null; element_values = @{} }
+    try {
+        [xml]$x = [System.IO.File]::ReadAllText($Path)
+    } catch {
+        $res.errors += "config is not valid XML: $($_.Exception.Message)"
+        return $res
+    }
+    $root = $x.DocumentElement
+    if ($root.LocalName -ne 'CityCatConfiguration') { $res.errors += "unexpected root element '$($root.LocalName)'" }
+    foreach ($pair in @(@('SimulationRunTime', 'runtime_s'), @('OutputFrequency', 'frequency_s'))) {
+        $node = $root.SelectSingleNode($pair[0])
+        if ($null -eq $node) { $res.errors += "missing <$($pair[0])>"; continue }
+        $units = $node.GetAttribute('units')
+        if ($units -and $units -ne 'secs') { $res.errors += "<$($pair[0])> units '$units' (expected secs)" }
+        $val = ConvertTo-Double $node.InnerText.Trim()
+        if ($null -eq $val -or $val -le 0) { $res.errors += "<$($pair[0])> is not a positive number" } else { $res[$pair[1]] = $val }
+    }
+    $ba = $root.SelectSingleNode('BuildingsAlgorithm'); if ($ba) { $res.buildings_algorithm = $ba.InnerText.Trim() }
+    $rd = $root.SelectSingleNode('RainfallData'); if ($rd) { $res.rainfall_spatial = $rd.GetAttribute('spatial') }
+    $iw = $root.SelectSingleNode('InitSurfaceWaterElevation'); if ($iw) { $res.init_wl_spatial = $iw.GetAttribute('spatial') }
+    $md = $root.SelectSingleNode('CreateMaxDepthFile'); if ($md) { $res.create_max_depth = ($md.InnerText.Trim() -eq 'True') }
+    foreach ($child in $root.ChildNodes) {
+        if ($child.NodeType -eq [System.Xml.XmlNodeType]::Element) { $res.element_values[$child.LocalName] = $child.OuterXml }
+    }
+    if ($null -ne $res.runtime_s -and $null -ne $res.frequency_s) {
+        $ratio = $res.runtime_s / $res.frequency_s
+        if ([math]::Abs($ratio - [math]::Round($ratio)) -gt 1e-9) {
+            $res.warnings += 'SimulationRunTime is not a multiple of OutputFrequency; the final partial interval is not expected to produce an output.'
+        }
+    }
+    $res.ok = ($res.errors.Count -eq 0)
+    return $res
+}
+
+function Test-RainfallFile {
+    <# Single-zone format observed in all project files:
+       '* * *' comment lines, a record count, then 'time_s value' pairs. #>
+    param([string]$Path, $RuntimeS)
+    $res = [ordered]@{ ok = $false; errors = @(); warnings = @(); records = $null; last_time_s = $null }
+    $fi = Get-Item -LiteralPath $Path
+    if ($fi.Length -eq 0) { $res.errors += 'rainfall file is empty'; return $res }
+    $lines = @(Get-Content -LiteralPath $Path | Where-Object { $_.Trim() -ne '' -and -not $_.TrimStart().StartsWith('*') })
+    if ($lines.Count -lt 1) { $res.errors += 'no data lines'; return $res }
+    $n = 0
+    if (-not [int]::TryParse($lines[0].Trim(), [ref]$n)) { $res.errors += "first data line '$($lines[0])' is not a record count"; return $res }
+    $pairs = @($lines | Select-Object -Skip 1)
+    if ($pairs.Count -ne $n) { $res.errors += "record count $n does not match $($pairs.Count) data pairs" }
+    $prev = $null
+    foreach ($p in $pairs) {
+        $tok = $p.Trim() -split '\s+'
+        if ($tok.Count -lt 2) { $res.errors += "malformed line '$p'"; continue }
+        $t = ConvertTo-Double $tok[0]; $v = ConvertTo-Double $tok[1]
+        if ($null -eq $t -or $null -eq $v) { $res.errors += "non-numeric line '$p'"; continue }
+        if ($v -lt 0) { $res.errors += "negative rainfall at t=$t" }
+        if ($null -ne $prev -and $t -le $prev) { $res.errors += "times not strictly increasing at t=$t" }
+        $prev = $t
+    }
+    $res.records = $pairs.Count
+    $res.last_time_s = $prev
+    if ($null -ne $prev -and $null -ne $RuntimeS -and $prev -lt $RuntimeS) {
+        $res.warnings += "rainfall series ends at $prev s, before SimulationRunTime $RuntimeS s"
+    }
+    $res.ok = ($res.errors.Count -eq 0)
+    return $res
+}
+
+function Get-ExpectedOutputs {
+    param([double]$RuntimeS, [double]$FrequencyS)
+    $n = [int][math]::Floor($RuntimeS / $FrequencyS + 1e-9)
+    $list = New-Object System.Collections.ArrayList
+    for ($k = 0; $k -le $n; $k++) { [void]$list.Add([pscustomobject]@{ index = $k; time_s = $k * $FrequencyS }) }
+    return , $list
+}
+
+function Get-RslFiles {
+    <# Returns RSL files of one run in a directory keyed by output index. #>
+    param([string]$Directory, [int]$R, [int]$C)
+    $map = @{}
+    if (-not (Test-Path -LiteralPath $Directory -PathType Container)) { return $map }
+    $rx = '^R' + $R + '_C' + $C + '_T(\d+)_(.+)min\.rsl$'
+    foreach ($f in [System.IO.Directory]::GetFiles($Directory, ('R{0}_C{1}_T*.rsl' -f $R, $C))) {
+        $name = [System.IO.Path]::GetFileName($f)
+        $m = [regex]::Match($name, $rx)
+        if ($m.Success) { $map[[int]$m.Groups[1].Value] = [pscustomobject]@{ path = $f; name = $name; minutes_label = $m.Groups[2].Value } }
+    }
+    return $map
+}
+
+function Get-OutputDirectories {
+    param($Ctx, [int]$R, [int]$C)
+    return [ordered]@{
+        legacy = [System.IO.Path]::Combine($Ctx.WorkDir, ('R{0}C{1}_SurfaceMaps' -f $R, $C))
+        flat   = $Ctx.FlatDir
+    }
+}
+
+function Test-RowText {
+    param([string]$Line, [int]$ExpectedFields, [string]$Separator)
+    $r = @{ ok = $false; nonfinite = $false }
+    if ([string]::IsNullOrWhiteSpace($Line)) { return $r }
+    if ($Separator -eq ',') { $tok = $Line.Trim().Split(',') } else { $tok = $Line.Trim() -split '\s+' }
+    if ($tok.Count -ne $ExpectedFields) { return $r }
+    foreach ($t in $tok) {
+        if ($t -match '(?i)nan|inf') { $r.nonfinite = $true; continue }
+        if ($null -eq (ConvertTo-Double $t)) { return $r }
+    }
+    $r.ok = $true
+    return $r
+}
+
+function Get-FileTailLine {
+    param([System.IO.FileStream]$Stream)
+    $len = $Stream.Length
+    $take = [int][math]::Min($len, 65536)
+    [void]$Stream.Seek($len - $take, [System.IO.SeekOrigin]::Begin)
+    $buf = New-Object byte[] $take
+    $read = 0
+    while ($read -lt $take) {
+        $n = $Stream.Read($buf, $read, $take - $read)
+        if ($n -le 0) { break }
+        $read += $n
+    }
+    $text = [System.Text.Encoding]::ASCII.GetString($buf, 0, $read).TrimEnd("`r", "`n", ' ')
+    $idx = $text.LastIndexOf("`n")
+    if ($idx -ge 0) { return $text.Substring($idx + 1).Trim() }
+    return $text.Trim()
+}
+
+function Measure-TextFile {
+    <# Streams the file in 4 MiB chunks: counts lines and detects nan/inf
+       tokens without loading the file into memory. #>
+    param([System.IO.FileStream]$Stream)
+    [void]$Stream.Seek(0, [System.IO.SeekOrigin]::Begin)
+    $buf = New-Object byte[] 4194304
+    $newlines = [int64]0
+    $nonfinite = $false
+    $carry = ''
+    $last = [byte]10
+    while (($n = $Stream.Read($buf, 0, $buf.Length)) -gt 0) {
+        $s = [System.Text.Encoding]::ASCII.GetString($buf, 0, $n)
+        $newlines += $s.Length - $s.Replace("`n", '').Length
+        if (-not $nonfinite) {
+            $t = $carry + $s
+            if ($t.IndexOf('nan', [System.StringComparison]::OrdinalIgnoreCase) -ge 0 -or
+                $t.IndexOf('inf', [System.StringComparison]::OrdinalIgnoreCase) -ge 0) { $nonfinite = $true }
+            if ($s.Length -ge 2) { $carry = $s.Substring($s.Length - 2) } else { $carry = $s }
+        }
+        $last = $buf[$n - 1]
+    }
+    $lines = $newlines
+    if ($Stream.Length -gt 0 -and $last -ne 10) { $lines += 1 }
+    return @{ lines = $lines; nonfinite = $nonfinite }
+}
+
+function Test-RslFile {
+    param([string]$Path, [double]$ExpectedTimeS, [string]$MinutesLabel, [string]$Level)
+    $r = [ordered]@{ size_bytes = $null; header_ok = $false; header_time_s = $null; time_ok = $false
+        name_minutes_ok = $null; first_row_ok = $false; last_row_ok = $false; data_rows = $null
+        nonfinite_found = $false; errors = @() }
+    $fs = $null
+    try {
+        $fs = [System.IO.File]::Open($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+        $r.size_bytes = $fs.Length
+        if ($fs.Length -eq 0) { $r.errors += 'empty file'; return $r }
+        $sr = New-Object System.IO.StreamReader($fs, [System.Text.Encoding]::ASCII, $false, 65536, $true)
+        $header = $sr.ReadLine()
+        $first = $sr.ReadLine()
+        $sr.Dispose()
+        $m = [regex]::Match([string]$header, '^\s*XCen\s+YCen\s+Depth\s+Vx\s+Vy\s+T_([-+0-9.eE]+)_sec\s*$')
+        if ($m.Success) {
+            $r.header_ok = $true
+            $r.header_time_s = ConvertTo-Double $m.Groups[1].Value
+            if ($null -ne $r.header_time_s -and [math]::Abs($r.header_time_s - $ExpectedTimeS) -le 1e-3) { $r.time_ok = $true }
+            else { $r.errors += "header time $($r.header_time_s) s does not match expected $ExpectedTimeS s" }
+        } else { $r.errors += "unexpected header '$header'" }
+        $mins = ConvertTo-Double $MinutesLabel
+        if ($null -ne $mins) {
+            $r.name_minutes_ok = ([math]::Abs($mins * 60.0 - $ExpectedTimeS) -le 1e-3)
+            if (-not $r.name_minutes_ok) { $r.errors += "file name minutes '$MinutesLabel' do not match expected $ExpectedTimeS s" }
+        }
+        $fr = Test-RowText $first 5 ' '
+        $r.first_row_ok = $fr.ok
+        if (-not $fr.ok) { $r.errors += 'first data row missing or malformed' }
+        $lastLine = Get-FileTailLine $fs
+        $lr = Test-RowText $lastLine 5 ' '
+        $r.last_row_ok = $lr.ok
+        if (-not $lr.ok) { $r.errors += 'last data row malformed (truncated file?)' }
+        $r.nonfinite_found = ($fr.nonfinite -or $lr.nonfinite)
+        if ($Level -eq 'full') {
+            $meas = Measure-TextFile $fs
+            $r.data_rows = $meas.lines - 1
+            if ($meas.nonfinite) { $r.nonfinite_found = $true }
+            if ($r.data_rows -lt 1) { $r.errors += 'no data rows' }
+        }
+    } catch {
+        $r.errors += "read error: $($_.Exception.Message)"
+    } finally {
+        if ($fs) { $fs.Dispose() }
+    }
+    return $r
+}
+
+function Test-MaxDepthFile {
+    param([string]$Path, [string]$Level)
+    $r = [ordered]@{ present = $false; header_ok = $false; data_rows = $null; nonfinite_found = $false; errors = @() }
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $r }
+    $r.present = $true
+    $fs = [System.IO.File]::Open($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+    try {
+        $sr = New-Object System.IO.StreamReader($fs, [System.Text.Encoding]::ASCII, $false, 65536, $true)
+        $h = $sr.ReadLine(); $first = $sr.ReadLine(); $sr.Dispose()
+        $r.header_ok = ($h -match '^\s*XCen,YCen,Depth\s*$')
+        if (-not $r.header_ok) { $r.errors += "unexpected max-depth header '$h'" }
+        $fr = Test-RowText $first 3 ','
+        if (-not $fr.ok) { $r.errors += 'max-depth first row missing or malformed' }
+        if ($Level -eq 'full') {
+            $meas = Measure-TextFile $fs
+            $r.data_rows = $meas.lines - 1
+            $r.nonfinite_found = $meas.nonfinite
+        }
+    } finally { $fs.Dispose() }
+    return $r
+}
+
+# ---------------------------------------------------------------------------
+# Working-directory snapshots and mesh records
+# ---------------------------------------------------------------------------
+function Get-DirSnapshot {
+    param([string]$Directory)
+    $snap = @{}
+    foreach ($f in [System.IO.Directory]::GetFiles($Directory)) {
+        $fi = New-Object System.IO.FileInfo($f)
+        $snap[$fi.Name] = @{ size = $fi.Length; mtime = $fi.LastWriteTimeUtc.Ticks }
+    }
+    return $snap
+}
+
+function Compare-DirSnapshot {
+    param($Before, $After, $Ctx)
+    $changes = New-Object System.Collections.ArrayList
+    foreach ($name in $After.Keys) {
+        if ($name -match '^R\d+_C\d+_' -or $name -like '*.rsl') { continue }
+        if ($name -eq $Ctx.LogFileName -or $name -eq $Ctx.LockName) { continue }
+        if (-not $Before.ContainsKey($name)) { [void]$changes.Add(@{ name = $name; change = 'created' }); continue }
+        $b = $Before[$name]; $a = $After[$name]
+        if ($b.size -ne $a.size -or $b.mtime -ne $a.mtime) { [void]$changes.Add(@{ name = $name; change = 'modified' }) }
+    }
+    foreach ($name in $Before.Keys) {
+        if ($name -eq $Ctx.LogFileName -or $name -eq $Ctx.LockName) { continue }
+        if (-not $After.ContainsKey($name)) { [void]$changes.Add(@{ name = $name; change = 'deleted' }) }
+    }
+    return , $changes
+}
+
+function Get-MeshFingerprint {
+    param($Ctx, $Config)
+    $cfg = [ordered]@{}
+    foreach ($el in $Ctx.MeshConfigElements) { $cfg[$el] = [string](Get-Prop $Config.element_values $el '') }
+    return [ordered]@{
+        executable_sha256 = $Ctx.ExeSha
+        inputs            = $Ctx.MeshInputHashes
+        config_elements   = $cfg
+    }
+}
+
+function Test-AsciiHeaderMatch {
+    <# For mesh files that start with an ESRI ASCII header (the legacy
+       Domain_DEM.ASC.mod does), compare the grid definition with the DEM. #>
+    param([string]$MeshPath, $DemHeader)
+    $h = Read-AsciiGridHeader $MeshPath
+    if ($null -eq $h) { return $null }
+    foreach ($k in @('ncols', 'nrows', 'cellsize', 'xllcorner', 'yllcorner')) {
+        if ($h.ContainsKey($k) -and $DemHeader.ContainsKey($k)) {
+            if ([math]::Abs([double]$h[$k] - [double]$DemHeader[$k]) -gt 1e-6) { return "grid $k differs from DEM ($($h[$k]) vs $($DemHeader[$k]))" }
+        }
+    }
+    return ''
+}
+
+function Test-MeshReuse {
+    param($Ctx, $Config)
+    $res = [ordered]@{ ok = $false; status = ''; source = $Ctx.MeshSource; reasons = @(); files = @(); record = $null }
+    $validated = @($Ctx.ReuseValidatedHashes) -contains $Ctx.ExeSha
+    if (-not $validated -and -not $Ctx.AllowUnvalidatedReuse) {
+        $res.status = 'blocked_reuse_not_validated'
+        $res.reasons += 'mesh reuse has not been validated for this executable SHA-256; add it to mesh.reuse_validated_for_executable_sha256 after the reuse-equivalence test, or set mesh.allow_unvalidated_reuse for that test only'
+        return $res
+    }
+    $files = @()
+    if ($Ctx.MeshSource -eq 'explicit_files') {
+        if (@($Ctx.ExplicitMeshFiles).Count -eq 0) { $res.status = 'blocked_mesh_unavailable'; $res.reasons += 'mesh.source is explicit_files but mesh.explicit_mesh_files is empty'; return $res }
+        foreach ($n in $Ctx.ExplicitMeshFiles) { $files += @{ name = $n; size = $null; sha256 = $null } }
+        $res.record = 'explicit_files'
+    } else {
+        if (-not (Test-Path -LiteralPath $Ctx.MeshRecordPath)) {
+            $res.status = 'blocked_mesh_unavailable'
+            $res.reasons += "no mesh record at $($Ctx.MeshRecordPath); run a mesh_mode=create run first or use mesh.source=explicit_files"
+            return $res
+        }
+        $rec = Get-Content -LiteralPath $Ctx.MeshRecordPath -Raw | ConvertFrom-Json
+        $res.record = $Ctx.MeshRecordPath
+        if ((Get-Prop $rec 'status') -ne 'valid') { $res.status = 'blocked_mesh_unavailable'; $res.reasons += "mesh record status is '$(Get-Prop $rec 'status')'"; return $res }
+        foreach ($f in @(Get-Prop $rec 'mesh_files' @())) { $files += @{ name = $f.name; size = $f.size_bytes; sha256 = $f.sha256 } }
+        if ($files.Count -eq 0) { $res.status = 'blocked_mesh_unavailable'; $res.reasons += 'mesh record lists no files'; return $res }
+        $want = Get-MeshFingerprint $Ctx $Config
+        $have = Get-Prop $rec 'fingerprint'
+        if ((Get-Prop $have 'executable_sha256') -ne $want.executable_sha256) { $res.reasons += 'mesh was created by a different executable' }
+        foreach ($k in $want.inputs.Keys) {
+            $hv = Get-Prop (Get-Prop $have 'inputs') $k
+            if ($hv -ne $want.inputs[$k]) { $res.reasons += "input '$k' differs from the one used to create the mesh" }
+        }
+        foreach ($k in $want.config_elements.Keys) {
+            $hv = Get-Prop (Get-Prop $have 'config_elements') $k
+            if ($hv -ne $want.config_elements[$k]) { $res.reasons += "config element <$k> differs from the one used to create the mesh" }
+        }
+    }
+    $inputTimes = @()
+    foreach ($p in $Ctx.MeshInputPaths) { $inputTimes += (Get-Item -LiteralPath $p).LastWriteTimeUtc }
+    foreach ($f in $files) {
+        $path = [System.IO.Path]::Combine($Ctx.WorkDir, $f.name)
+        if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { $res.reasons += "mesh file missing: $($f.name)"; continue }
+        $fi = Get-Item -LiteralPath $path
+        if ($fi.Length -eq 0) { $res.reasons += "mesh file empty: $($f.name)" }
+        if ($null -ne $f.size -and $fi.Length -ne [int64]$f.size) { $res.reasons += "mesh file size changed: $($f.name)" }
+        if ($null -ne $f.sha256) {
+            if ((Get-Sha256 $path) -ne $f.sha256) { $res.reasons += "mesh file content changed: $($f.name)" }
+        }
+        foreach ($t in $inputTimes) { if ($t -gt $fi.LastWriteTimeUtc) { $res.reasons += "an input file is newer than mesh file $($f.name)"; break } }
+        $hm = Test-AsciiHeaderMatch $path $Ctx.DemHeader
+        if ($hm) { $res.reasons += "$($f.name): $hm" }
+        $res.files += @{ name = $f.name; size_bytes = $fi.Length; last_write_utc = $fi.LastWriteTimeUtc.ToString('o'); mtime_ticks = $fi.LastWriteTimeUtc.Ticks }
+    }
+    if ($res.reasons.Count -gt 0) { $res.status = 'blocked_mesh_incompatible'; return $res }
+    $res.ok = $true
+    if ($Ctx.MeshSource -eq 'explicit_files') { $res.status = 'reuse_explicit_files_checked' } else { $res.status = 'reuse_verified' }
+    if (-not $validated) { $res.status += '_unvalidated_executable' }
+    return $res
+}
+
+function Save-MeshRecord {
+    param($Ctx, $Run, $Config, $Changes, [string[]]$ExcludeNames)
+    $files = @()
+    foreach ($c in $Changes) {
+        if ($c.change -eq 'deleted') { continue }
+        if ($Ctx.InputNames -contains $c.name -or $ExcludeNames -contains $c.name) { continue }
+        $path = [System.IO.Path]::Combine($Ctx.WorkDir, $c.name)
+        $fi = Get-Item -LiteralPath $path
+        $files += [ordered]@{ name = $c.name; change = $c.change; size_bytes = $fi.Length; sha256 = (Get-Sha256 $path); last_write_utc = $fi.LastWriteTimeUtc.ToString('o') }
+    }
+    $status = 'valid'
+    if ($files.Count -eq 0) { $status = 'no_mesh_files_detected' }
+    $rec = [ordered]@{
+        status         = $status
+        created_utc    = (Get-Date).ToUniversalTime().ToString('o')
+        session_id     = $Ctx.SessionId
+        run_id         = $Run.run_id
+        detection      = 'new or modified top-level files in the working directory during the -cmesh run, excluding outputs, the CityCAT log, the lock file and declared inputs'
+        mesh_files     = $files
+        fingerprint    = Get-MeshFingerprint $Ctx $Config
+    }
+    Write-JsonFile $Ctx.MeshRecordPath $rec
+    Copy-Item -LiteralPath $Ctx.MeshRecordPath -Destination ([System.IO.Path]::Combine($Ctx.MeshDir, ('mesh_record_{0}_{1}.json' -f $Ctx.SessionId, $Run.run_id)))
+    return $rec
+}
+
+function Suspend-MeshRecord {
+    <# A create run is about to overwrite the mesh: archive the current record
+       so it cannot be used if the create run fails. #>
+    param($Ctx, [string]$RunId)
+    if (Test-Path -LiteralPath $Ctx.MeshRecordPath) {
+        $dest = [System.IO.Path]::Combine($Ctx.MeshDir, ('superseded_{0}_{1}_current_mesh.json' -f $Ctx.SessionId, $RunId))
+        Move-Item -LiteralPath $Ctx.MeshRecordPath -Destination $dest
+    }
+}
+
+# ---------------------------------------------------------------------------
+# Locking
+# ---------------------------------------------------------------------------
+function Enter-DirectoryLock {
+    param($Ctx)
+    $path = [System.IO.Path]::Combine($Ctx.WorkDir, $Ctx.LockName)
+    $previous = $null
+    try {
+        $fs = [System.IO.File]::Open($path, [System.IO.FileMode]::OpenOrCreate, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+    } catch {
+        throw "Working directory is locked by another runner ($path): $($_.Exception.Message)"
+    }
+    if ($fs.Length -gt 0) {
+        $sr = New-Object System.IO.StreamReader($fs, $script:Utf8NoBom, $false, 4096, $true)
+        $previous = $sr.ReadToEnd(); $sr.Dispose()
+    }
+    $fs.SetLength(0)
+    $text = "session_id=$($Ctx.SessionId)`r`nhost=$([System.Environment]::MachineName)`r`npid=$PID`r`nstarted_utc=$((Get-Date).ToUniversalTime().ToString('o'))`r`n"
+    $bytes = $script:Utf8NoBom.GetBytes($text)
+    $fs.Write($bytes, 0, $bytes.Length); $fs.Flush()
+    $script:LockStream = $fs
+    return $previous
+}
+
+function Exit-DirectoryLock {
+    param($Ctx)
+    if ($script:LockStream) {
+        $script:LockStream.Dispose()
+        $script:LockStream = $null
+        try { Remove-Item -LiteralPath ([System.IO.Path]::Combine($Ctx.WorkDir, $Ctx.LockName)) -Force } catch { }
+    }
+}
+
+# ---------------------------------------------------------------------------
+# Output observation during the run (estimates, labelled as such)
+# ---------------------------------------------------------------------------
+function Update-OutputObservations {
+    param($Obs, $Dirs, [int]$R, [int]$C, [double]$Elapsed)
+    $nowUtc = (Get-Date).ToUniversalTime()
+    foreach ($d in $Dirs) {
+        if (-not (Test-Path -LiteralPath $d -PathType Container)) { continue }
+        foreach ($f in [System.IO.Directory]::GetFiles($d, ('R{0}_C{1}_*' -f $R, $C))) {
+            $name = [System.IO.Path]::GetFileName($f)
+            $size = (New-Object System.IO.FileInfo($f)).Length
+            if (-not $Obs.ContainsKey($name)) {
+                $Obs[$name] = @{ first_seen_utc = $nowUtc; first_seen_elapsed_s = $Elapsed; last_size_change_utc = $nowUtc; last_size_change_elapsed_s = $Elapsed; size = $size }
+            } elseif ($Obs[$name].size -ne $size) {
+                $Obs[$name].size = $size; $Obs[$name].last_size_change_utc = $nowUtc; $Obs[$name].last_size_change_elapsed_s = $Elapsed
+            }
+        }
+    }
+}
+
+# ---------------------------------------------------------------------------
+# Manifest loading and validation
+# ---------------------------------------------------------------------------
+function Get-RunSpecs {
+    param($M)
+    $errors = @()
+    $specs = New-Object System.Collections.ArrayList
+    $runs = @(Get-Prop $M 'runs' @())
+    if ($runs.Count -eq 0) { $errors += 'manifest has no runs' }
+    $ids = @{}; $pairs = @{}
+    $i = 0
+    foreach ($r in $runs) {
+        $i++
+        $rid = Get-Prop $r 'rainfall_id'; $cid = Get-Prop $r 'config_id'
+        $ri = 0; $ci = 0
+        if (-not [int]::TryParse([string]$rid, [ref]$ri) -or $ri -lt 0) { $errors += "run #${i}: rainfall_id '$rid' is not a non-negative integer"; continue }
+        if (-not [int]::TryParse([string]$cid, [ref]$ci) -or $ci -lt 0) { $errors += "run #${i}: config_id '$cid' is not a non-negative integer"; continue }
+        $runId = [string](Get-Prop $r 'run_id' ('R{0}C{1}' -f $ri, $ci))
+        if ($runId -notmatch '^[A-Za-z0-9_.-]+$') { $errors += "run #${i}: run_id '$runId' must match [A-Za-z0-9_.-]+" }
+        $mode = [string](Get-Prop $r 'mesh_mode' '')
+        if ($mode -notin @('create', 'reuse', 'none')) { $errors += "run '$runId': mesh_mode must be create, reuse or none" }
+        if ($ids.ContainsKey($runId)) { $errors += "duplicate run_id '$runId'" } else { $ids[$runId] = $true }
+        $pk = "$ri/$ci"
+        if ($pairs.ContainsKey($pk)) { $errors += "rainfall_id $ri with config_id $ci appears more than once (runs would share one output set)" } else { $pairs[$pk] = $true }
+        [void]$specs.Add([pscustomobject]@{
+            run_id = $runId; rainfall_id = $ri; config_id = $ci; mesh_mode = $mode
+            max_runtime_s = Get-Prop $r 'max_runtime_seconds' (Get-Prop $M 'max_runtime_seconds')
+            notes = [string](Get-Prop $r 'notes' '')
+        })
+    }
+    return @{ specs = $specs; errors = $errors }
+}
+
+# ---------------------------------------------------------------------------
+# One run
+# ---------------------------------------------------------------------------
+function New-SummaryRow {
+    param($Ctx, $Run)
+    $row = [ordered]@{}
+    foreach ($c in $script:SummaryColumns) { $row[$c] = $null }
+    $row.session_id = $Ctx.SessionId; $row.experiment_id = $Ctx.ExperimentId
+    $row.run_id = $Run.run_id; $row.rainfall_id = $Run.rainfall_id; $row.config_id = $Run.config_id
+    $row.mesh_mode = $Run.mesh_mode; $row.monitor_interval_s = $Ctx.MonitorInterval
+    $row.validation_level = $Ctx.ValidationLevel
+    $row.exit_code_source = 'not_launched'; $row.wall_clock_source = 'not_launched'
+    $row.cpu_time_source = 'not_launched'; $row.peak_working_set_source = 'not_launched'; $row.peak_private_source = 'not_launched'
+    $row.execution_status = 'not_launched'; $row.output_status = 'not_checked'; $row.hydro_qc_status = 'not_evaluated'
+    $row.citycat_log_status = 'not_applicable'; $row.mesh_status = 'not_applicable'
+    return $row
+}
+
+function Complete-Run {
+    param($Ctx, $Run, $Row, $Meta)
+    Add-CsvRow $Ctx.SummaryCsv $script:SummaryColumns $Row
+    if ($Meta) {
+        $Meta.summary = $Row
+        $Meta.metadata_written_utc = (Get-Date).ToUniversalTime().ToString('o')
+        Write-JsonFile $Meta.metadata_path $Meta
+    }
+    if ($Row.execution_status -ne 'not_launched' -or $Row.run_status -like 'skipped*') {
+        Add-CsvRow $Ctx.RegistryCsv $script:RegistryColumns ([ordered]@{
+            recorded_utc = (Get-Date).ToUniversalTime().ToString('o'); session_id = $Ctx.SessionId
+            experiment_id = $Ctx.ExperimentId; run_id = $Run.run_id; rainfall_id = $Run.rainfall_id
+            config_id = $Run.config_id; run_status = $Row.run_status; output_directory = $Row.output_directory })
+    }
+    Write-RunnerEvent ("{0}: {1} (exit={2}, wall={3}s, outputs {4}/{5})" -f $Run.run_id, $Row.run_status, (Format-Value $Row.exit_code), (Format-Value $Row.wall_clock_s), (Format-Value $Row.valid_outputs), (Format-Value $Row.expected_outputs))
+    Invoke-Backup $Ctx
+}
+
+function Test-ExistingOutputs {
+    param($Ctx, $Run)
+    $dirs = Get-OutputDirectories $Ctx $Run.rainfall_id $Run.config_id
+    $found = @()
+    foreach ($k in @('legacy', 'flat')) {
+        $map = Get-RslFiles $dirs[$k] $Run.rainfall_id $Run.config_id
+        if ($map.Count -gt 0) { $found += "$($map.Count) RSL file(s) in $($dirs[$k])" }
+    }
+    return $found
+}
+
+function Invoke-OutputValidation {
+    param($Ctx, $Run, $Row, $Plan)
+    $dirs = Get-OutputDirectories $Ctx $Run.rainfall_id $Run.config_id
+    $legacyMap = Get-RslFiles $dirs.legacy $Run.rainfall_id $Run.config_id
+    $flatMap = Get-RslFiles $dirs.flat $Run.rainfall_id $Run.config_id
+    $layout = $Ctx.OutputLayout
+    $notes = @()
+    if ($layout -eq 'auto') {
+        if ($legacyMap.Count -gt 0) { $layout = 'legacy'; if ($flatMap.Count -gt 0) { $notes += 'RSL files found in both legacy and flat locations; legacy used' } }
+        elseif ($flatMap.Count -gt 0) { $layout = 'flat' }
+        else { $layout = 'none_found' }
+    }
+    if ($layout -eq 'flat') { $map = $flatMap; $outDir = $dirs.flat } elseif ($layout -eq 'legacy') { $map = $legacyMap; $outDir = $dirs.legacy } else { $map = @{}; $outDir = '' }
+    $Row.output_layout = $layout; $Row.output_directory = $outDir
+
+    # Inventory: every file of this run with original timestamps.
+    $totalBytes = [int64]0
+    if ($outDir -and (Test-Path -LiteralPath $outDir -PathType Container)) {
+        if ($layout -eq 'legacy') { $pattern = '*' } else { $pattern = ('R{0}_C{1}_*' -f $Run.rainfall_id, $Run.config_id) }
+        foreach ($f in [System.IO.Directory]::GetFiles($outDir, $pattern)) {
+            $fi = New-Object System.IO.FileInfo($f)
+            $kind = 'other'; $idx = $null; $t = $null
+            $m = [regex]::Match($fi.Name, '_T(\d+)_.+min\.rsl$')
+            if ($m.Success) { $kind = 'rsl'; $idx = [int]$m.Groups[1].Value; $t = $idx * $Plan.frequency_s }
+            elseif ($fi.Name -like '*_max_depth.csv') { $kind = 'max_depth' }
+            $totalBytes += $fi.Length
+            if ($layout -eq 'legacy') { $rel = [System.IO.Path]::GetFileName($outDir) + '/' + $fi.Name } else { $rel = $fi.Name }
+            Add-CsvRow $Ctx.InventoryCsv $script:InventoryColumns ([ordered]@{
+                session_id = $Ctx.SessionId; run_id = $Run.run_id; file_name = $fi.Name; relative_path = $rel; kind = $kind
+                output_index = $idx; sim_time_s = $t; size_bytes = $fi.Length
+                last_write_utc = $fi.LastWriteTimeUtc.ToString('o'); last_write_local = $fi.LastWriteTime.ToString('o')
+                creation_utc = $fi.CreationTimeUtc.ToString('o') })
+        }
+    }
+    $Row.total_output_bytes = $totalBytes
+
+    $missing = @(); $invalid = @(); $nonfinite = @(); $valid = 0
+    $results = @()
+    foreach ($e in $Plan.expected) {
+        $v = [ordered]@{ session_id = $Ctx.SessionId; run_id = $Run.run_id; output_index = $e.index; expected_time_s = $e.time_s
+            file_name = ''; present = $false; validation_level = $Ctx.ValidationLevel; valid = $false; errors = '' }
+        if ($map.ContainsKey($e.index)) {
+            $f = $map[$e.index]
+            $t = Test-RslFile $f.path $e.time_s $f.minutes_label $Ctx.ValidationLevel
+            $v.file_name = $f.name; $v.present = $true
+            foreach ($k in @('size_bytes', 'header_ok', 'header_time_s', 'time_ok', 'name_minutes_ok', 'first_row_ok', 'last_row_ok', 'data_rows', 'nonfinite_found')) { $v[$k] = $t[$k] }
+            $v.errors = ($t.errors -join '; ')
+            if ($t.nonfinite_found) { $nonfinite += $e.index }
+        } else {
+            $missing += $e.index
+            $v.errors = 'missing'
+        }
+        $results += $v
+    }
+    # Row-count consistency across all timesteps (same mesh -> same cells).
+    $rows = @($results | Where-Object { $null -ne $_['data_rows'] } | ForEach-Object { [int64]$_['data_rows'] } | Sort-Object -Unique)
+    $refRows = $null
+    $t0 = @($results | Where-Object { $_.output_index -eq 0 -and $null -ne $_['data_rows'] })
+    if ($t0.Count -gt 0) { $refRows = [int64]$t0[0]['data_rows'] } elseif ($rows.Count -gt 0) { $refRows = $rows[0] }
+    foreach ($v in $results) {
+        if (-not $v.present) { $v.valid = $false; continue }
+        $consistent = $null
+        if ($null -ne $v['data_rows'] -and $null -ne $refRows) {
+            $consistent = ([int64]$v['data_rows'] -eq $refRows)
+            if (-not $consistent) { $v.errors = (@($v.errors, "data rows $($v['data_rows']) differ from T0 ($refRows)") | Where-Object { $_ }) -join '; ' }
+        }
+        $v.rows_consistent = $consistent
+        $structOk = $v.header_ok -and $v.time_ok -and $v.first_row_ok -and $v.last_row_ok -and ($v.name_minutes_ok -ne $false) -and ($consistent -ne $false)
+        if ($Ctx.ValidationLevel -eq 'full' -and ($null -eq $v['data_rows'] -or [int64]$v['data_rows'] -lt 1)) { $structOk = $false }
+        $v.valid = [bool]$structOk
+        if ($structOk) { $valid++ } else { $invalid += $v.output_index }
+    }
+    foreach ($v in $results) { Add-CsvRow $Ctx.ValidationCsv $script:ValidationColumns $v }
+    $extra = @($map.Keys | Where-Object { $_ -gt ($Plan.expected.Count - 1) })
+    if ($extra.Count -gt 0) { $notes += "unexpected extra output indices: $($extra -join ',')" }
+
+    $Row.expected_outputs = $Plan.expected.Count
+    $Row.found_outputs = $map.Count
+    $Row.valid_outputs = $valid
+    $Row.missing_output_indices = ($missing -join ';')
+    $Row.invalid_output_indices = ($invalid -join ';')
+    $Row.nonfinite_output_indices = ($nonfinite -join ';')
+    if ($rows.Count -eq 1) { $Row.rsl_data_rows = $rows[0] } elseif ($rows.Count -gt 1) { $Row.rsl_data_rows = 'inconsistent' }
+
+    if ($map.Count -eq 0) { $Row.output_status = 'none_found' }
+    elseif ($missing.Count -gt 0) { $Row.output_status = 'incomplete' }
+    elseif ($invalid.Count -gt 0) { $Row.output_status = 'invalid' }
+    else { $Row.output_status = 'complete' }
+
+    $md = $null
+    if ($Plan.create_max_depth -and $outDir) {
+        $md = Test-MaxDepthFile ([System.IO.Path]::Combine($outDir, ('R{0}_C{1}_max_depth.csv' -f $Run.rainfall_id, $Run.config_id))) $Ctx.ValidationLevel
+        if (-not $md.present) { $notes += 'max-depth file missing' }
+        elseif ($md.errors.Count -gt 0) { $notes += ('max-depth: ' + ($md.errors -join '; ')) }
+        elseif ($null -ne $md.data_rows -and $null -ne $refRows -and $md.data_rows -ne $refRows) { $notes += "max-depth rows $($md.data_rows) differ from RSL rows $refRows" }
+        if ($md.nonfinite_found) { $nonfinite += 'max_depth' ; $Row.nonfinite_output_indices = ($nonfinite -join ';') }
+    }
+
+    if ($map.Count -eq 0) { $Row.hydro_qc_status = 'not_evaluated' }
+    elseif ($nonfinite.Count -gt 0) { $Row.hydro_qc_status = 'fail_nonfinite_values' }
+    elseif ($Ctx.ValidationLevel -eq 'full') { $Row.hydro_qc_status = 'pass' }
+    else { $Row.hydro_qc_status = 'pass_sampled_rows_only' }
+    return @{ notes = $notes; max_depth = $md }
+}
+
+function Invoke-CityCatRun {
+    param($Ctx, $Run, $Plan)
+    $row = New-SummaryRow $Ctx $Run
+    $row.simulation_runtime_s = $Plan.runtime_s; $row.output_frequency_s = $Plan.frequency_s
+    $row.expected_outputs = $Plan.expected.Count
+
+    $existing = @(Test-ExistingOutputs $Ctx $Run)
+    if ($existing.Count -gt 0) {
+        $row.run_status = 'skipped_existing_outputs'
+        $row.message = 'not run, outputs already present (never overwritten): ' + ($existing -join '; ')
+        Complete-Run $Ctx $Run $row $null
+        return $row
+    }
+
+    $runDir = [System.IO.Path]::Combine($Ctx.RunsDir, $Run.run_id)
+    if (Test-Path -LiteralPath $runDir) { throw "run directory already exists: $runDir" }
+    [void](New-Item -ItemType Directory -Path $runDir)
+    $meta = [ordered]@{
+        metadata_path = [System.IO.Path]::Combine($runDir, 'run_metadata.json')
+        runner_version = $script:RunnerVersion; session_id = $Ctx.SessionId; experiment_id = $Ctx.ExperimentId
+        run_id = $Run.run_id; rainfall_id = $Run.rainfall_id; config_id = $Run.config_id; mesh_mode = $Run.mesh_mode
+        status = 'preparing'; working_directory = $Ctx.WorkDir; executable = $Ctx.ExePath; executable_sha256 = $Ctx.ExeSha
+        launcher = $Ctx.Launcher; config_file = $Plan.config_path; config_sha256 = $Plan.config_sha256
+        rainfall_file = $Plan.rainfall_path; rainfall_sha256 = $Plan.rainfall_sha256
+        simulation_runtime_s = $Plan.runtime_s; output_frequency_s = $Plan.frequency_s
+        expected_outputs = @($Plan.expected | ForEach-Object { [ordered]@{ index = $_.index; time_s = $_.time_s } })
+        monitor_interval_s = $Ctx.MonitorInterval; output_poll_interval_s = $Ctx.PollInterval
+        preflight_warnings = $Plan.warnings
+    }
+
+    # Mesh checks before anything is changed.
+    $meshCheck = $null
+    if ($Run.mesh_mode -eq 'reuse') {
+        $meshCheck = Test-MeshReuse $Ctx $Plan.config
+        $meta.mesh_check = $meshCheck
+        $row.mesh_status = $meshCheck.status
+        if (-not $meshCheck.ok) {
+            $row.run_status = $meshCheck.status
+            $row.message = ($meshCheck.reasons -join '; ')
+            $meta.status = $row.run_status
+            Complete-Run $Ctx $Run $row $meta
+            return $row
+        }
+    } elseif ($Run.mesh_mode -eq 'create') {
+        Suspend-MeshRecord $Ctx $Run.run_id
+        $row.mesh_status = 'create_pending'
+    }
+
+    # Quarantine a CityCAT log that predates this run.
+    $logPath = [System.IO.Path]::Combine($Ctx.WorkDir, $Ctx.LogFileName)
+    if (Test-Path -LiteralPath $logPath) {
+        $q = [System.IO.Path]::Combine($Ctx.StaleDir, ('{0}_{1}_preexisting_{2}' -f $Ctx.SessionId, $Run.run_id, $Ctx.LogFileName))
+        Move-Item -LiteralPath $logPath -Destination $q
+        $meta.preexisting_log_quarantined_to = $q
+        Write-RunnerEvent "$($Run.run_id): pre-existing $($Ctx.LogFileName) moved to $q so it cannot be attributed to this run" 'WARN'
+    }
+
+    $citycatArgs = @('-r', [string]$Run.rainfall_id, '-c', [string]$Run.config_id)
+    if ($Run.mesh_mode -eq 'create') { $citycatArgs += '-cmesh' } elseif ($Run.mesh_mode -eq 'reuse') { $citycatArgs += '-rmesh' }
+    $row.command_line = ([System.IO.Path]::GetFileName($Ctx.ExePath) + ' ' + ($citycatArgs -join ' '))
+    if ($Ctx.Launcher) {
+        $filePath = $Ctx.Launcher
+        $allArgs = @($Ctx.LauncherArgs) + @($Ctx.ExePath) + $citycatArgs
+    } else {
+        $filePath = $Ctx.ExePath
+        $allArgs = $citycatArgs
+    }
+    $argString = Join-ProcessArguments $allArgs
+    $meta.command_line = $row.command_line
+    $meta.process_file = $filePath; $meta.process_arguments = $argString
+
+    $stdoutPath = [System.IO.Path]::Combine($runDir, 'stdout.txt')
+    $stderrPath = [System.IO.Path]::Combine($runDir, 'stderr.txt')
+    $before = Get-DirSnapshot $Ctx.WorkDir
+    $obs = @{}
+    $obsDirs = @()
+    $od = Get-OutputDirectories $Ctx $Run.rainfall_id $Run.config_id
+    if ($Ctx.OutputLayout -ne 'flat') { $obsDirs += $od.legacy }
+    if ($Ctx.OutputLayout -ne 'legacy') { $obsDirs += $od.flat }
+
+    $proc = $null
+    $sw = New-Object System.Diagnostics.Stopwatch
+    $sampleIdx = 0
+    $maxWs = $null; $maxPriv = $null; $minFree = $null; $nFailed = 0
+    $lastCpu = $null
+    $normalEnd = $false; $timedOut = $false; $launchFailed = $false; $launchError = ''; $runnerError = ''
+    $launchUtc = $null; $launchLocal = $null; $endUtc = $null; $endLocal = $null
+
+    $recordSample = {
+        param([string]$Note)
+        $s = Get-ProcessSample $proc
+        $fr = Get-SystemFreeRam
+        $script:sampleRow = [ordered]@{
+            session_id = $Ctx.SessionId; run_id = $Run.run_id; sample_index = $sampleIdx
+            sample_utc = (Get-Date).ToUniversalTime().ToString('o'); elapsed_s = $sw.Elapsed.TotalSeconds
+            sample_status = $s.sample_status; cpu_total_s = $s.cpu_total_s; cpu_user_s = $s.cpu_user_s; cpu_kernel_s = $s.cpu_kernel_s
+            working_set_bytes = $s.working_set_bytes; peak_working_set_bytes = $s.peak_working_set_bytes; private_bytes = $s.private_bytes
+            thread_count = $s.thread_count; handle_count = $s.handle_count
+            system_free_ram_bytes = $fr[0]; free_ram_source = $fr[1]; note = (@($Note, $s.note) | Where-Object { $_ }) -join '; '
+        }
+        Add-CsvRow $Ctx.ResourceCsv $script:ResourceColumns $script:sampleRow
+        return $s, $fr
+    }
+
+    try {
+        $meta.status = 'launching'
+        Write-JsonFile $meta.metadata_path $meta
+        Write-RunnerEvent "$($Run.run_id): launching $($row.command_line)"
+        $launchLocal = Get-Date
+        $launchUtc = $launchLocal.ToUniversalTime()
+        $sw.Start()
+        try {
+            $sp = @{ FilePath = $filePath; ArgumentList = $argString; WorkingDirectory = $Ctx.WorkDir; PassThru = $true }
+            if ($Ctx.ConsoleMode -eq 'redirect') {
+                $sp.NoNewWindow = $true; $sp.RedirectStandardOutput = $stdoutPath; $sp.RedirectStandardError = $stderrPath
+                $meta.stdout_stderr = 'captured to stdout.txt / stderr.txt'
+            } else {
+                $meta.stdout_stderr = 'not captured (console_mode new_window, as in the legacy start /wait batch files)'
+            }
+            $proc = Start-Process @sp
+            $null = $proc.Handle   # caches the handle so ExitCode is available (Windows PowerShell 5.1)
+        } catch {
+            $launchFailed = $true
+            $launchError = $_.Exception.Message
+        }
+        if (-not $launchFailed) {
+            $meta.status = 'running'
+            $meta.child_pid = $proc.Id
+            $meta.launch_local = $launchLocal.ToString('o'); $meta.launch_utc = $launchUtc.ToString('o')
+            $meta.utc_offset_minutes_at_launch = Get-UtcOffsetMinutes $launchLocal
+            try { $meta.process_start_time_local = $proc.StartTime.ToString('o') } catch { $meta.process_start_time_local = $null }
+            Write-JsonFile $meta.metadata_path $meta
+
+            $nextSample = 0.0; $nextPoll = 0.0
+            $maxRt = $null
+            if ($null -ne $Run.max_runtime_s) { $maxRt = [double]$Run.max_runtime_s }
+            while ($true) {
+                $el = $sw.Elapsed.TotalSeconds
+                if ($el -ge $nextPoll) { Update-OutputObservations $obs $obsDirs $Run.rainfall_id $Run.config_id $el; $nextPoll += $Ctx.PollInterval }
+                if ($el -ge $nextSample -and -not $proc.HasExited) {
+                    $res = & $recordSample ''
+                    $s = $res[0]; $fr = $res[1]
+                    $sampleIdx++
+                    if ($s.sample_status -eq 'failed') { $nFailed++ }
+                    if ($null -ne $s.working_set_bytes -and ($null -eq $maxWs -or $s.working_set_bytes -gt $maxWs)) { $maxWs = $s.working_set_bytes }
+                    if ($null -ne $s.private_bytes -and ($null -eq $maxPriv -or $s.private_bytes -gt $maxPriv)) { $maxPriv = $s.private_bytes }
+                    if ($null -ne $s.peak_working_set_bytes) { $meta.last_sampled_peak_working_set_bytes = $s.peak_working_set_bytes }
+                    if ($null -ne $s.cpu_total_s) { $lastCpu = $s }
+                    if ($null -ne $fr[0] -and ($null -eq $minFree -or $fr[0] -lt $minFree)) { $minFree = $fr[0] }
+                    while ($nextSample -le $el) { $nextSample += $Ctx.MonitorInterval }
+                }
+                if ($proc.HasExited) { break }
+                if ($null -ne $maxRt -and $el -ge $maxRt) {
+                    Write-RunnerEvent "$($Run.run_id): max_runtime_seconds $maxRt reached, terminating PID $($proc.Id)" 'WARN'
+                    $timedOut = $true
+                    try { $proc.Kill() } catch { }
+                    break
+                }
+                $waitMs = [int][math]::Max(50, [math]::Min(1000, 1000 * ([math]::Min($nextSample, $nextPoll) - $sw.Elapsed.TotalSeconds)))
+                [void]$proc.WaitForExit($waitMs)
+            }
+            $proc.WaitForExit()
+        }
+        $sw.Stop()
+        $endLocal = Get-Date; $endUtc = $endLocal.ToUniversalTime()
+        $normalEnd = $true
+    } catch {
+        $runnerError = $_.Exception.Message
+        throw
+    } finally {
+        if (-not $normalEnd) {
+            if ($sw.IsRunning) { $sw.Stop() }
+            $endLocal = Get-Date; $endUtc = $endLocal.ToUniversalTime()
+            if ($proc -and -not $proc.HasExited) {
+                Write-RunnerEvent "$($Run.run_id): runner stopped before CityCAT exited, terminating PID $($proc.Id)" 'WARN'
+                try { $proc.Kill(); [void]$proc.WaitForExit(10000) } catch { }
+            }
+            if (-not $runnerError) { $script:Interrupted = $true }
+        }
+        $row.launch_local = $launchLocal; $row.launch_utc = $launchUtc; $row.end_local = $endLocal; $row.end_utc = $endUtc
+        if ($null -ne $launchUtc) {
+            $row.wall_clock_s = $sw.Elapsed.TotalSeconds
+            $row.wall_clock_source = 'System.Diagnostics.Stopwatch (launch to process exit)'
+            if (-not $normalEnd) { $row.wall_clock_source = 'System.Diagnostics.Stopwatch (launch to interruption)' }
+        }
+        $meta.end_local = Format-Value $endLocal; $meta.end_utc = Format-Value $endUtc
+        if ($null -ne $endLocal) { $meta.utc_offset_minutes_at_end = Get-UtcOffsetMinutes $endLocal }
+
+        if ($launchFailed) {
+            $row.execution_status = 'launch_failed'; $row.run_status = 'launch_failed'
+            $row.message = "process could not be started: $launchError"
+        } elseif ($proc) {
+            # Exit code
+            if ($proc.HasExited) {
+                try { $row.exit_code = $proc.ExitCode; $row.exit_code_source = 'Process.ExitCode' } catch { $row.exit_code_source = "unavailable: $($_.Exception.Message)" }
+            } else { $row.exit_code_source = 'unavailable: process did not exit' }
+            # CPU (final value after exit if available, else last sample)
+            $cpuOk = $false
+            try {
+                $row.cpu_total_s = $proc.TotalProcessorTime.TotalSeconds
+                $row.cpu_user_s = $proc.UserProcessorTime.TotalSeconds
+                $row.cpu_kernel_s = $proc.PrivilegedProcessorTime.TotalSeconds
+                $row.cpu_time_source = 'Process times read after exit'
+                $cpuOk = $true
+            } catch { }
+            if (-not $cpuOk) {
+                if ($lastCpu) {
+                    $row.cpu_total_s = $lastCpu.cpu_total_s; $row.cpu_user_s = $lastCpu.cpu_user_s; $row.cpu_kernel_s = $lastCpu.cpu_kernel_s
+                    $row.cpu_time_source = 'last monitoring sample (lower bound)'
+                } else { $row.cpu_time_source = 'unavailable' }
+            }
+            if ($null -ne $row.cpu_total_s -and $null -ne $row.wall_clock_s -and $row.wall_clock_s -gt 0) {
+                $row.mean_cpu_cores_used = $row.cpu_total_s / $row.wall_clock_s
+            }
+            # Peak memory
+            $pm = Get-ExitedProcessMemory $proc
+            if ($pm) {
+                $row.peak_working_set_bytes = $pm.peak_ws; $row.peak_working_set_source = 'GetProcessMemoryInfo.PeakWorkingSetSize after exit'
+                $row.peak_private_bytes = $pm.peak_private; $row.peak_private_source = 'GetProcessMemoryInfo.PeakPagefileUsage (peak commit) after exit'
+            } else {
+                $lp = Get-Prop $meta 'last_sampled_peak_working_set_bytes'
+                if ($null -ne $lp) { $row.peak_working_set_bytes = $lp; $row.peak_working_set_source = 'Process.PeakWorkingSet64 at last sample (may miss a peak in the final interval)' }
+                else { $row.peak_working_set_source = 'unavailable' }
+                if ($null -ne $maxPriv) { $row.peak_private_bytes = $maxPriv; $row.peak_private_source = 'max sampled Process.PrivateMemorySize64 (sampled, lower bound)' }
+                else { $row.peak_private_source = 'unavailable' }
+            }
+            $row.max_sampled_working_set_bytes = $maxWs; $row.max_sampled_private_bytes = $maxPriv
+            $row.min_system_free_ram_bytes = $minFree
+            $row.n_resource_samples = $sampleIdx; $row.n_failed_samples = $nFailed
+            # Final CPU-only sample after exit for completeness.
+            $fr = Get-SystemFreeRam
+            Add-CsvRow $Ctx.ResourceCsv $script:ResourceColumns ([ordered]@{
+                session_id = $Ctx.SessionId; run_id = $Run.run_id; sample_index = $sampleIdx
+                sample_utc = (Get-Date).ToUniversalTime().ToString('o'); elapsed_s = $sw.Elapsed.TotalSeconds
+                sample_status = 'final_after_exit'; cpu_total_s = $row.cpu_total_s; cpu_user_s = $row.cpu_user_s; cpu_kernel_s = $row.cpu_kernel_s
+                peak_working_set_bytes = $row.peak_working_set_bytes; system_free_ram_bytes = $fr[0]; free_ram_source = $fr[1]
+                note = 'memory of an exited process is not sampled; peak from ' + $row.peak_working_set_source })
+
+            if ($runnerError) { $row.execution_status = 'runner_error' }
+            elseif (-not $normalEnd) { $row.execution_status = 'interrupted' }
+            elseif ($timedOut) { $row.execution_status = 'timeout_killed' }
+            elseif ($row.exit_code -eq 0 -and $row.exit_code_source -eq 'Process.ExitCode') { $row.execution_status = 'success' }
+            else { $row.execution_status = 'failed_exit_code' }
+        }
+
+        if (-not $launchFailed) {
+            # Poll once more so files finished at exit are observed.
+            Update-OutputObservations $obs $obsDirs $Run.rainfall_id $Run.config_id $sw.Elapsed.TotalSeconds
+            foreach ($name in ($obs.Keys | Sort-Object)) {
+                $o = $obs[$name]
+                Add-CsvRow $Ctx.ObservationCsv $script:ObservationColumns ([ordered]@{
+                    session_id = $Ctx.SessionId; run_id = $Run.run_id; file_name = $name
+                    first_seen_utc = $o.first_seen_utc.ToString('o'); first_seen_elapsed_s = $o.first_seen_elapsed_s
+                    last_size_change_utc = $o.last_size_change_utc.ToString('o'); last_size_change_elapsed_s = $o.last_size_change_elapsed_s
+                    last_seen_size_bytes = $o.size; poll_interval_s = $Ctx.PollInterval
+                    provenance = 'estimate: runner directory polling; true events lie within one poll interval before these times' })
+            }
+
+            # CityCAT log: move into the run folder, then check it belongs to this run.
+            if (Test-Path -LiteralPath $logPath) {
+                $li = Get-Item -LiteralPath $logPath
+                $dest = [System.IO.Path]::Combine($runDir, $Ctx.LogFileName)
+                Move-Item -LiteralPath $logPath -Destination $dest
+                $meta.citycat_log = $dest
+                $meta.citycat_log_last_write_utc = $li.LastWriteTimeUtc.ToString('o')
+                $logStatus = 'captured'
+                if ($null -ne $launchUtc -and $li.LastWriteTimeUtc -lt $launchUtc.AddSeconds(-2)) { $logStatus = 'stale_suspected_mtime_before_launch' }
+                else {
+                    $txt = [System.IO.File]::ReadAllText($dest)
+                    $names = [regex]::Matches($txt, 'Started writing file (R(\d+)_C(\d+)_T\d+_[^ ]+\.rsl)')
+                    $wrong = @($names | Where-Object { [int]$_.Groups[2].Value -ne $Run.rainfall_id -or [int]$_.Groups[3].Value -ne $Run.config_id })
+                    if ($wrong.Count -gt 0) { $logStatus = 'mismatch_other_run_files' }
+                    elseif ($names.Count -eq 0) { $logStatus = 'captured_no_output_entries' }
+                    else { $logStatus = 'captured_verified' }
+                }
+                $row.citycat_log_status = $logStatus
+            } else {
+                $row.citycat_log_status = 'missing'
+            }
+
+            $after = Get-DirSnapshot $Ctx.WorkDir
+            $changes = Compare-DirSnapshot $before $after $Ctx
+            $meta.workdir_changes = @($changes)
+            $row.workdir_changes = (@($changes | ForEach-Object { "$($_.change):$($_.name)" }) -join ';')
+            $touchedInputs = @($changes | Where-Object { $Ctx.InputNames -contains $_.name -or $_.name -eq [System.IO.Path]::GetFileName($Plan.config_path) -or $_.name -eq [System.IO.Path]::GetFileName($Plan.rainfall_path) })
+            if ($touchedInputs.Count -gt 0) { Write-RunnerEvent "$($Run.run_id): input file(s) changed during the run: $(($touchedInputs | ForEach-Object { $_.name }) -join ', ')" 'WARN' }
+
+            $val = Invoke-OutputValidation $Ctx $Run $row $Plan
+            $meta.validation_notes = $val.notes
+            $meta.max_depth_check = $val.max_depth
+
+            # Mesh bookkeeping.
+            if ($Run.mesh_mode -eq 'create') {
+                if ($row.execution_status -eq 'success') {
+                    $rec = Save-MeshRecord $Ctx $Run $Plan.config $changes @([System.IO.Path]::GetFileName($Plan.config_path), [System.IO.Path]::GetFileName($Plan.rainfall_path))
+                    $row.mesh_status = 'created_' + $rec.status
+                    $meta.mesh_record = $rec
+                } else { $row.mesh_status = 'create_failed_no_record' }
+            } elseif ($Run.mesh_mode -eq 'reuse' -and $meshCheck) {
+                $modified = @()
+                foreach ($f in $meshCheck.files) {
+                    $p = [System.IO.Path]::Combine($Ctx.WorkDir, $f.name)
+                    if (-not (Test-Path -LiteralPath $p)) { $modified += "$($f.name) deleted" }
+                    elseif ((Get-Item -LiteralPath $p).LastWriteTimeUtc.Ticks -ne $f.mtime_ticks) { $modified += "$($f.name) rewritten" }
+                }
+                if ($modified.Count -gt 0) { $row.mesh_status = $meshCheck.status + ';mesh_modified_during_run:' + ($modified -join ',') }
+            }
+
+            $msgs = @()
+            if ($runnerError) { $msgs += "runner error: $runnerError" }
+            if ($val.notes.Count -gt 0) { $msgs += $val.notes }
+            if ($row.execution_status -eq 'success') {
+                if ($row.output_status -eq 'complete' -and $row.hydro_qc_status -like 'pass*') { $row.run_status = 'completed_validated' }
+                elseif ($row.output_status -eq 'none_found' -or $row.output_status -eq 'incomplete') { $row.run_status = 'completed_outputs_incomplete' }
+                elseif ($row.output_status -eq 'invalid') { $row.run_status = 'completed_outputs_invalid' }
+                else { $row.run_status = 'completed_qc_failed' }
+                if ($row.citycat_log_status -ne 'captured_verified') { $msgs += "CityCAT log status: $($row.citycat_log_status)" }
+            } else {
+                $row.run_status = $row.execution_status
+            }
+            if ($Plan.warnings.Count -gt 0) { $msgs += $Plan.warnings }
+            $row.message = ($msgs -join ' | ')
+            $meta.status = $row.run_status
+        }
+        Complete-Run $Ctx $Run $row $meta
+    }
+    return $row
+}
+
+# ---------------------------------------------------------------------------
+# Backup and optional analysis
+# ---------------------------------------------------------------------------
+function Invoke-Backup {
+    param($Ctx)
+    if (-not $Ctx.BackupEnabled) { return }
+    try {
+        if (-not (Test-Path -LiteralPath $Ctx.BackupRoot -PathType Container)) {
+            $Ctx.BackupStatus = "destination_unavailable: $($Ctx.BackupRoot)"
+            return
+        }
+        $dest = [System.IO.Path]::Combine($Ctx.BackupRoot, $Ctx.ExperimentId, $Ctx.SessionId)
+        if (-not (Test-Path -LiteralPath $dest)) { [void](New-Item -ItemType Directory -Path $dest -Force) }
+        $copied = 0; $skipped = @()
+        $base = $Ctx.SessionDir.TrimEnd('\', '/')
+        foreach ($f in Get-ChildItem -LiteralPath $Ctx.SessionDir -Recurse -File) {
+            if ($f.Extension -eq '.rsl' -or $f.Length -gt $Ctx.BackupMaxBytes) { $skipped += $f.Name; continue }
+            $rel = $f.FullName.Substring($base.Length).TrimStart('\', '/')
+            $target = [System.IO.Path]::Combine($dest, $rel)
+            $tdir = [System.IO.Path]::GetDirectoryName($target)
+            if (-not (Test-Path -LiteralPath $tdir)) { [void](New-Item -ItemType Directory -Path $tdir -Force) }
+            Copy-Item -LiteralPath $f.FullName -Destination $target -Force
+            if ((Get-Item -LiteralPath $target).Length -ne $f.Length) { throw "size mismatch after copying $rel" }
+            $copied++
+        }
+        $Ctx.BackupStatus = "ok: $copied file(s) copied to $dest"
+        if ($skipped.Count -gt 0) { $Ctx.BackupStatus += "; skipped (rsl or larger than limit): $($skipped -join ',')" }
+    } catch {
+        $Ctx.BackupStatus = "failed: $($_.Exception.Message)"
+        Write-RunnerEvent "backup failed: $($_.Exception.Message)" 'WARN'
+    }
+}
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+function Invoke-Main {
+    $manifestPath = [System.IO.Path]::GetFullPath($Manifest)
+    if (-not (Test-Path -LiteralPath $manifestPath -PathType Leaf)) { throw "manifest not found: $manifestPath" }
+    $manifestText = [System.IO.File]::ReadAllText($manifestPath)
+    try { $M = $manifestText | ConvertFrom-Json } catch { throw "manifest is not valid JSON: $($_.Exception.Message)" }
+    $manifestDir = [System.IO.Path]::GetDirectoryName($manifestPath)
+
+    $errors = @()
+    $schema = [string](Get-Prop $M 'schema_version' '')
+    if ($schema -ne '1.0') { $errors += "schema_version must be '1.0' (got '$schema')" }
+    $expId = [string](Get-Prop $M 'experiment_id' '')
+    if ($expId -notmatch '^[A-Za-z0-9_.-]+$') { $errors += 'experiment_id is required and must match [A-Za-z0-9_.-]+' }
+    $wdRaw = [string](Get-Prop $M 'working_directory' '')
+    if (-not $wdRaw) { $errors += 'working_directory is required' }
+    $workDir = $null
+    if ($wdRaw) {
+        $workDir = Resolve-FullPath $wdRaw $manifestDir
+        if ($workDir.Length -gt ([System.IO.Path]::GetPathRoot($workDir)).Length) { $workDir = $workDir.TrimEnd('\', '/') }
+        if (-not (Test-Path -LiteralPath $workDir -PathType Container)) { $errors += "working_directory does not exist: $workDir" }
+    }
+    $monitor = [double](Get-Prop $M 'monitor_interval_seconds' 10)
+    if ($monitor -lt 0.2) { $errors += 'monitor_interval_seconds must be >= 0.2' }
+    $poll = [double](Get-Prop $M 'output_poll_seconds' 2)
+    if ($poll -lt 0.1) { $errors += 'output_poll_seconds must be >= 0.1' }
+    $layout = [string](Get-Prop $M 'output_layout' 'auto')
+    if ($layout -notin @('auto', 'legacy', 'flat')) { $errors += 'output_layout must be auto, legacy or flat' }
+    $level = [string](Get-Prop $M 'rsl_validation_level' 'full')
+    if ($level -notin @('quick', 'full')) { $errors += 'rsl_validation_level must be quick or full' }
+    $onFailure = [string](Get-Prop $M 'on_failure' 'stop')
+    if ($onFailure -notin @('stop', 'continue')) { $errors += 'on_failure must be stop or continue' }
+    $consoleMode = [string](Get-Prop $M 'console_mode' 'redirect')
+    if ($consoleMode -notin @('redirect', 'new_window')) { $errors += 'console_mode must be redirect or new_window' }
+    if ($consoleMode -eq 'new_window' -and -not $script:IsWin) { $errors += 'console_mode new_window is only supported on Windows' }
+    $spec = Get-RunSpecs $M
+    $errors += $spec.errors
+    $meshCfg = Get-Prop $M 'mesh'
+    $meshSource = [string](Get-Prop $meshCfg 'source' 'runner_record')
+    if ($meshSource -notin @('runner_record', 'explicit_files')) { $errors += 'mesh.source must be runner_record or explicit_files' }
+    if ($errors.Count -gt 0) { throw ("manifest invalid:`n  - " + ($errors -join "`n  - ")) }
+
+    $runs = @($spec.specs)
+    if ($RunIds) {
+        $unknown = @($RunIds | Where-Object { $_ -notin @($runs | ForEach-Object { $_.run_id }) })
+        if ($unknown.Count -gt 0) { throw "unknown run_id(s) requested: $($unknown -join ', ')" }
+        $runs = @($runs | Where-Object { $_.run_id -in $RunIds })
+    }
+
+    # Session and logging directory, created and verified before anything runs.
+    $startLocal = Get-Date
+    $rand = -join ((48..57) + (97..102) | Get-Random -Count 4 | ForEach-Object { [char]$_ })
+    $sessionId = '{0}_{1}_{2}_{3}' -f $startLocal.ToString('yyyyMMddTHHmmss', $script:Inv), ([System.Environment]::MachineName -replace '[^A-Za-z0-9-]', ''), $PID, $rand
+    $logRoot = Resolve-FullPath ([string](Get-Prop $M 'log_root' 'citycat_runner_logs')) $workDir
+    $sessionDir = [System.IO.Path]::Combine($logRoot, 'sessions', $sessionId)
+    if ($ValidateOnly) { $sessionDir += '_validate' }
+    foreach ($d in @($logRoot, $sessionDir, [System.IO.Path]::Combine($sessionDir, 'runs'), [System.IO.Path]::Combine($logRoot, 'mesh'), [System.IO.Path]::Combine($logRoot, 'stale_logs'))) {
+        if (-not (Test-Path -LiteralPath $d)) { [void](New-Item -ItemType Directory -Path $d) }
+    }
+    $probe = [System.IO.Path]::Combine($sessionDir, '.write_probe')
+    [System.IO.File]::WriteAllText($probe, 'ok'); [System.IO.File]::Delete($probe)
+    $script:EventLog = [System.IO.Path]::Combine($sessionDir, 'events.log')
+    Write-RunnerEvent "session $sessionId started (runner $($script:RunnerVersion), PowerShell $($PSVersionTable.PSVersion))"
+
+    $exeRaw = [string](Get-Prop $M 'executable' 'CityCat.exe')
+    $launcherRaw = [string](Get-Prop $M 'launcher' '')
+    $backupCfg = Get-Prop $M 'backup'
+    $ctx = [pscustomobject]@{
+        SessionId = $sessionId; ExperimentId = $expId; WorkDir = $workDir; LogRoot = $logRoot; SessionDir = $sessionDir
+        RunsDir = [System.IO.Path]::Combine($sessionDir, 'runs'); MeshDir = [System.IO.Path]::Combine($logRoot, 'mesh')
+        StaleDir = [System.IO.Path]::Combine($logRoot, 'stale_logs')
+        MeshRecordPath = [System.IO.Path]::Combine($logRoot, 'mesh', 'current_mesh.json')
+        SummaryCsv = [System.IO.Path]::Combine($sessionDir, 'simulation_summary.csv')
+        ResourceCsv = [System.IO.Path]::Combine($sessionDir, 'resource_monitoring.csv')
+        InventoryCsv = [System.IO.Path]::Combine($sessionDir, 'output_inventory.csv')
+        ValidationCsv = [System.IO.Path]::Combine($sessionDir, 'rsl_validation.csv')
+        ObservationCsv = [System.IO.Path]::Combine($sessionDir, 'output_observations.csv')
+        RegistryCsv = [System.IO.Path]::Combine($logRoot, 'run_registry.csv')
+        ExePath = Resolve-FullPath $exeRaw $workDir; ExeSha = $null
+        Launcher = $null; LauncherArgs = @(@(Get-Prop $M 'launcher_args' @()) | ForEach-Object { [string]$_ })
+        MonitorInterval = $monitor; PollInterval = $poll; OutputLayout = $layout; ValidationLevel = $level
+        FlatDir = Resolve-FullPath ([string](Get-Prop $M 'flat_output_directory' '.')) $workDir
+        LogFileName = [string](Get-Prop $M 'citycat_log_name' 'CityCat_Log.txt'); LockName = '.citycat_runner.lock'
+        ConsoleMode = $consoleMode
+        MeshSource = $meshSource
+        ExplicitMeshFiles = @(@(Get-Prop $meshCfg 'explicit_mesh_files' @()) | ForEach-Object { [string]$_ })
+        MeshConfigElements = @(@(Get-Prop $meshCfg 'compatibility_config_elements' @('BuildingsAlgorithm')) | ForEach-Object { [string]$_ })
+        ReuseValidatedHashes = @(@(Get-Prop $meshCfg 'reuse_validated_for_executable_sha256' @()) | ForEach-Object { ([string]$_).ToLowerInvariant() })
+        AllowUnvalidatedReuse = [bool](Get-Prop $meshCfg 'allow_unvalidated_reuse' $false)
+        MeshInputHashes = [ordered]@{}; MeshInputPaths = @(); InputNames = @(); DemHeader = $null
+        BackupEnabled = [bool](Get-Prop $backupCfg 'enabled' $false)
+        BackupRoot = [string](Get-Prop $backupCfg 'destination' '')
+        BackupMaxBytes = [int64]([double](Get-Prop $backupCfg 'max_file_mb' 512) * 1MB)
+        BackupStatus = 'disabled'
+    }
+    if ($ctx.BackupEnabled -and -not $ctx.BackupRoot) { throw 'backup.enabled is true but backup.destination is empty' }
+    if ($launcherRaw) {
+        $cmd = Get-Command $launcherRaw -ErrorAction SilentlyContinue
+        if ($null -eq $cmd) { throw "launcher not found: $launcherRaw" }
+        $ctx.Launcher = $cmd.Source
+        Write-RunnerEvent "launcher '$($ctx.Launcher)' in use: this is a TEST configuration, not a production CityCAT run" 'WARN'
+    }
+
+    $session = [ordered]@{
+        runner_version = $script:RunnerVersion; session_id = $sessionId; mode = $(if ($ValidateOnly) { 'validate_only' } else { 'execute' })
+        status = 'preflight'; experiment_id = $expId; description = [string](Get-Prop $M 'description' '')
+        manifest_path = $manifestPath; manifest_sha256 = (Get-Sha256 $manifestPath)
+        started_local = $startLocal.ToString('o'); started_utc = $startLocal.ToUniversalTime().ToString('o')
+        working_directory = $workDir; log_root = $logRoot; requested_run_ids = @($runs | ForEach-Object { $_.run_id })
+        host = Get-HostInfo; executable = $null; launcher = $ctx.Launcher; inputs = [ordered]@{}
+        settings = [ordered]@{ monitor_interval_s = $monitor; output_poll_s = $poll; output_layout = $layout; rsl_validation_level = $level
+            on_failure = $onFailure; console_mode = $consoleMode; mesh_source = $meshSource
+            mesh_compatibility_config_elements = $ctx.MeshConfigElements; allow_unvalidated_reuse = $ctx.AllowUnvalidatedReuse }
+        preflight = [ordered]@{ errors = @(); warnings = @(); runs = @() }
+    }
+    $sessionMetaPath = [System.IO.Path]::Combine($sessionDir, 'session_metadata.json')
+    Copy-Item -LiteralPath $manifestPath -Destination ([System.IO.Path]::Combine($sessionDir, 'manifest_used.json'))
+    Write-JsonFile $sessionMetaPath $session
+
+    $lockHeld = $false
+    $exitCode = 0
+    try {
+        if (-not $ValidateOnly) {
+            $prev = Enter-DirectoryLock $ctx
+            $lockHeld = $true
+            if ($prev) { $session.preflight.warnings += "stale lock file found and recovered (previous holder no longer running): $($prev -replace "`r`n", ' ')" }
+        }
+
+        # ---------------- global pre-flight ----------------
+        $pfErr = @(); $pfWarn = @()
+        if (-not (Test-Path -LiteralPath $ctx.ExePath -PathType Leaf)) { $pfErr += "executable not found: $($ctx.ExePath)" }
+        else {
+            $ctx.ExeSha = Get-Sha256 $ctx.ExePath
+            $ei = Get-Item -LiteralPath $ctx.ExePath
+            $ver = $null; try { $ver = $ei.VersionInfo.FileVersion } catch { }
+            $session.executable = [ordered]@{ path = $ctx.ExePath; sha256 = $ctx.ExeSha; size_bytes = $ei.Length; last_write_utc = $ei.LastWriteTimeUtc.ToString('o'); file_version = $ver }
+            $expSha = [string](Get-Prop $M 'expected_executable_sha256' '')
+            if ($expSha -and $expSha.ToLowerInvariant() -ne $ctx.ExeSha) { $pfErr += "executable SHA-256 $($ctx.ExeSha) does not match expected_executable_sha256 $expSha" }
+            if (-not $expSha) { $pfWarn += 'expected_executable_sha256 not set; the executable identity is recorded but not enforced' }
+        }
+        $inputsCfg = Get-Prop $M 'inputs'
+        $hashInputs = [bool](Get-Prop $M 'hash_inputs' $true)
+        $needMeshHashes = (@($runs | Where-Object { $_.mesh_mode -ne 'none' }).Count -gt 0)
+        $declared = [ordered]@{
+            dem = [string](Get-Prop $inputsCfg 'dem' 'Domain_DEM.asc')
+            buildings = Get-Prop $inputsCfg 'buildings' 'Buildings.txt'
+            green_areas = Get-Prop $inputsCfg 'green_areas' 'GreenAreas.txt'
+        }
+        $optional = @(Get-Prop $inputsCfg 'optional' @())
+        $meshRelevantOptional = @(@(Get-Prop $inputsCfg 'mesh_relevant_optional' @()) | ForEach-Object { [string]$_ })
+        $inputList = @()
+        foreach ($k in $declared.Keys) {
+            if ($null -eq $declared[$k] -or [string]$declared[$k] -eq '') { $pfWarn += "input '$k' declared null: not checked"; continue }
+            $inputList += @{ key = $k; name = [string]$declared[$k]; mesh = $true }
+        }
+        foreach ($o in $optional) { $inputList += @{ key = 'optional:' + [string]$o; name = [string]$o; mesh = ($meshRelevantOptional -contains [string]$o) } }
+        foreach ($s in @(Get-Prop $inputsCfg 'spatial_rainfall_files' @())) { $inputList += @{ key = 'spatial_rainfall:' + [string]$s; name = [string]$s; mesh = $false } }
+        foreach ($in in $inputList) {
+            $p = Resolve-FullPath $in.name $workDir
+            $entry = [ordered]@{ path = $p; exists = $false; size_bytes = $null; sha256 = $null; last_write_utc = $null }
+            if (-not (Test-Path -LiteralPath $p -PathType Leaf)) { $pfErr += "input '$($in.key)' not found: $p" }
+            else {
+                $fi = Get-Item -LiteralPath $p
+                $entry.exists = $true; $entry.size_bytes = $fi.Length; $entry.last_write_utc = $fi.LastWriteTimeUtc.ToString('o')
+                if ($fi.Length -eq 0) { $pfErr += "input '$($in.key)' is empty: $p" }
+                if ($hashInputs -or ($in.mesh -and $needMeshHashes)) {
+                    $entry.sha256 = Get-Sha256 $p
+                }
+                if ($in.mesh) {
+                    $ctx.MeshInputHashes[$in.key] = $entry.sha256
+                    $ctx.MeshInputPaths += $p
+                }
+                if ([System.IO.Path]::GetDirectoryName($p) -eq $workDir) { $ctx.InputNames += $fi.Name }
+                if ($in.key -eq 'dem') {
+                    $ctx.DemHeader = Read-AsciiGridHeader $p
+                    if ($null -eq $ctx.DemHeader) { $pfErr += 'DEM does not start with a valid ESRI ASCII header' }
+                    else { $entry.grid = $ctx.DemHeader }
+                }
+                if ($in.key -in @('buildings', 'green_areas')) {
+                    $first = (Get-Content -LiteralPath $p -TotalCount 1)
+                    $nPoly = 0
+                    if (-not [int]::TryParse(([string]$first).Trim(), [ref]$nPoly)) { $pfErr += "input '$($in.key)' first line is not a polygon count" } else { $entry.polygon_count = $nPoly }
+                }
+            }
+            $session.inputs[$in.key] = $entry
+        }
+        if ($layout -eq 'flat' -and -not (Test-Path -LiteralPath $ctx.FlatDir -PathType Container)) { $pfErr += "flat_output_directory does not exist: $($ctx.FlatDir)" }
+        try {
+            $root = [System.IO.Path]::GetPathRoot($workDir)
+            $di = New-Object System.IO.DriveInfo($root)
+            $session.disk = [ordered]@{ root = $root; free_bytes = $di.AvailableFreeSpace; total_bytes = $di.TotalSize }
+            $minFreeGb = Get-Prop $M 'min_free_disk_gb'
+            if ($null -ne $minFreeGb -and $di.AvailableFreeSpace -lt [double]$minFreeGb * 1GB) { $pfErr += "free disk space $([math]::Round($di.AvailableFreeSpace / 1GB, 2)) GiB is below min_free_disk_gb $minFreeGb" }
+        } catch { $session.disk = "unavailable: $($_.Exception.Message)" }
+
+        # Another CityCAT started from this same executable (outside the runner)?
+        if ($script:IsWin -and (Test-Path -LiteralPath $ctx.ExePath)) {
+            $procName = [System.IO.Path]::GetFileNameWithoutExtension($ctx.ExePath)
+            $same = @()
+            foreach ($p in @(Get-Process -Name $procName -ErrorAction SilentlyContinue)) {
+                $pp = $null; try { $pp = $p.Path } catch { }
+                if ($pp -and ([System.IO.Path]::GetFullPath($pp) -eq $ctx.ExePath)) { $same += $p.Id }
+            }
+            if ($same.Count -gt 0) { $pfErr += "a process from this executable is already running (PID $($same -join ',')); refusing to start a second simulation in the same directory" }
+        }
+
+        # ---------------- per-run pre-flight ----------------
+        $plans = @{}
+        $configCache = @{}
+        foreach ($r in $runs) {
+            $plan = [ordered]@{ run_id = $r.run_id; errors = @(); warnings = @(); config = $null; expected = @() }
+            $cfgPath = [System.IO.Path]::Combine($workDir, ('CityCat_Config_{0}.txt' -f $r.config_id))
+            $rainPath = [System.IO.Path]::Combine($workDir, ('Rainfall_Data_{0}.txt' -f $r.rainfall_id))
+            $plan.config_path = $cfgPath; $plan.rainfall_path = $rainPath
+            if (-not (Test-Path -LiteralPath $cfgPath -PathType Leaf)) { $plan.errors += "config not found: $cfgPath" }
+            else {
+                if (-not $configCache.ContainsKey($cfgPath)) { $configCache[$cfgPath] = Read-CityCatConfig $cfgPath }
+                $cfg = $configCache[$cfgPath]
+                $plan.config = $cfg; $plan.config_sha256 = Get-Sha256 $cfgPath
+                $plan.errors += $cfg.errors; $plan.warnings += $cfg.warnings
+                if ($cfg.ok) {
+                    $plan.runtime_s = $cfg.runtime_s; $plan.frequency_s = $cfg.frequency_s; $plan.create_max_depth = $cfg.create_max_depth
+                    $plan.expected = Get-ExpectedOutputs $cfg.runtime_s $cfg.frequency_s
+                }
+                if ($cfg.rainfall_spatial -eq 'True' -and @(Get-Prop $inputsCfg 'spatial_rainfall_files' @()).Count -eq 0) {
+                    $plan.errors += 'config uses spatial rainfall; list the spatial rainfall files under inputs.spatial_rainfall_files'
+                }
+                if ($cfg.init_wl_spatial -eq 'True' -and $optional.Count -eq 0) {
+                    $plan.warnings += 'config uses spatial initial water elevation; no optional input files are declared'
+                }
+            }
+            if (-not (Test-Path -LiteralPath $rainPath -PathType Leaf)) { $plan.errors += "rainfall not found: $rainPath" }
+            else {
+                $plan.rainfall_sha256 = Get-Sha256 $rainPath
+                if ($plan.config -and $plan.config.rainfall_spatial -ne 'True') {
+                    $rt = Test-RainfallFile $rainPath $plan.runtime_s
+                    $plan.errors += $rt.errors; $plan.warnings += $rt.warnings
+                }
+            }
+            if ($r.mesh_mode -eq 'reuse') {
+                $vh = @($ctx.ReuseValidatedHashes) -contains $ctx.ExeSha
+                if (-not $vh -and -not $ctx.AllowUnvalidatedReuse) { $plan.errors += 'mesh reuse requested but not validated for this executable (see mesh.reuse_validated_for_executable_sha256)' }
+                $createdBefore = @($runs | Select-Object -First ([array]::IndexOf($runs, $r)) | Where-Object { $_.mesh_mode -eq 'create' }).Count -gt 0
+                if (-not $createdBefore -and $meshSource -eq 'runner_record' -and -not (Test-Path -LiteralPath $ctx.MeshRecordPath)) {
+                    $plan.errors += 'mesh reuse requested but no mesh record exists and no earlier run in this manifest creates one'
+                }
+            }
+            $existing = @(Test-ExistingOutputs $ctx $r)
+            if ($existing.Count -gt 0) { $plan.warnings += 'outputs already exist; this run will be skipped: ' + ($existing -join '; ') }
+            $plan.command_line = '{0} -r {1} -c {2}{3}' -f [System.IO.Path]::GetFileName($ctx.ExePath), $r.rainfall_id, $r.config_id, $(if ($r.mesh_mode -eq 'create') { ' -cmesh' } elseif ($r.mesh_mode -eq 'reuse') { ' -rmesh' } else { '' })
+            $plans[$r.run_id] = $plan
+            $session.preflight.runs += [ordered]@{ run_id = $r.run_id; command_line = $plan.command_line; expected_outputs = @($plan.expected).Count
+                runtime_s = Get-Prop $plan 'runtime_s'; frequency_s = Get-Prop $plan 'frequency_s'; errors = $plan.errors; warnings = $plan.warnings }
+        }
+        $session.preflight.errors = $pfErr
+        $session.preflight.warnings += $pfWarn
+        foreach ($w in $pfWarn) { Write-RunnerEvent $w 'WARN' }
+        foreach ($e in $pfErr) { Write-RunnerEvent $e 'ERROR' }
+        $runErrors = 0
+        foreach ($r in $runs) {
+            foreach ($e in $plans[$r.run_id].errors) { Write-RunnerEvent "$($r.run_id): $e" 'ERROR'; $runErrors++ }
+            foreach ($w in $plans[$r.run_id].warnings) { Write-RunnerEvent "$($r.run_id): $w" 'WARN' }
+        }
+
+        if ($ValidateOnly) {
+            foreach ($r in $runs) { Write-RunnerEvent "planned: $($plans[$r.run_id].command_line)" }
+            $session.status = $(if ($pfErr.Count -eq 0 -and $runErrors -eq 0) { 'preflight_passed' } else { 'preflight_failed' })
+            Write-JsonFile ([System.IO.Path]::Combine($sessionDir, 'preflight_report.json')) $session.preflight
+            if ($session.status -eq 'preflight_passed') { $exitCode = 0 } else { $exitCode = 2 }
+            return $exitCode
+        }
+        if ($pfErr.Count -gt 0 -or ($runErrors -gt 0 -and $onFailure -eq 'stop')) {
+            $session.status = 'preflight_failed'
+            foreach ($r in $runs) {
+                $row = New-SummaryRow $ctx $r
+                $row.run_status = 'not_run_preflight_failed'
+                $row.message = ((@($pfErr) + @($plans[$r.run_id].errors)) -join '; ')
+                Add-CsvRow $ctx.SummaryCsv $script:SummaryColumns $row
+            }
+            Write-RunnerEvent 'pre-flight failed: nothing was launched' 'ERROR'
+            return 2
+        }
+
+        # ---------------- execution ----------------
+        $session.status = 'running'
+        Write-JsonFile $sessionMetaPath $session
+        $stop = $false
+        $results = @()
+        foreach ($r in $runs) {
+            $plan = $plans[$r.run_id]
+            if ($stop) {
+                $row = New-SummaryRow $ctx $r
+                $row.run_status = 'not_run_stopped_after_failure'; $row.message = 'on_failure=stop after an earlier failed run'
+                Add-CsvRow $ctx.SummaryCsv $script:SummaryColumns $row
+                $results += $row.run_status
+                continue
+            }
+            if ($plan.errors.Count -gt 0) {
+                $row = New-SummaryRow $ctx $r
+                $row.run_status = 'not_run_preflight_failed'; $row.message = ($plan.errors -join '; ')
+                Add-CsvRow $ctx.SummaryCsv $script:SummaryColumns $row
+                $results += $row.run_status
+                continue
+            }
+            $row = Invoke-CityCatRun $ctx $r $plan | Select-Object -Last 1
+            $results += $row.run_status
+            if ($row.run_status -notin @('completed_validated', 'skipped_existing_outputs') -and $onFailure -eq 'stop') { $stop = $true }
+        }
+        $bad = @($results | Where-Object { $_ -notin @('completed_validated', 'skipped_existing_outputs') })
+        $session.status = $(if ($bad.Count -eq 0) { 'completed' } else { 'completed_with_failures' })
+        $exitCode = $(if ($bad.Count -eq 0) { 0 } else { 1 })
+        $session.run_statuses = $results
+    } catch [System.Management.Automation.PipelineStoppedException] {
+        $session.status = 'interrupted'
+        $exitCode = 3
+        throw
+    } finally {
+        if ($script:Interrupted) { $session.status = 'interrupted'; $exitCode = 3 }
+        $endLocal = Get-Date
+        $session.ended_local = $endLocal.ToString('o'); $session.ended_utc = $endLocal.ToUniversalTime().ToString('o')
+        $session.utc_offset_minutes_at_end = Get-UtcOffsetMinutes $endLocal
+        if ($lockHeld) { Exit-DirectoryLock $ctx }
+        if (-not $ValidateOnly) {
+            Invoke-Backup $ctx
+            $session.backup_status = $ctx.BackupStatus
+            $an = Get-Prop $M 'analysis'
+            $py = [string](Get-Prop $an 'python_executable' '')
+            if ($py -and $session.status -ne 'preflight_failed') {
+                try {
+                    $analysisScript = [System.IO.Path]::Combine($PSScriptRoot, 'analyse_citycat_performance.py')
+                    $out = & $py $analysisScript session --session-dir $sessionDir 2>&1
+                    [System.IO.File]::WriteAllText([System.IO.Path]::Combine($sessionDir, 'analysis_console.txt'), ($out | Out-String), $script:Utf8NoBom)
+                    $session.analysis_exit_code = $LASTEXITCODE
+                } catch { $session.analysis_exit_code = "failed: $($_.Exception.Message)" }
+            }
+        }
+        Write-JsonFile $sessionMetaPath $session
+        Write-RunnerEvent "session $sessionId finished with status $($session.status)"
+        if ($ctx.BackupEnabled -and -not $ValidateOnly) { Invoke-Backup $ctx }
+    }
+    return $exitCode
+}
+
+try {
+    $code = Invoke-Main | Select-Object -Last 1
+    exit $code
+} catch {
+    $msg = $_.Exception.Message
+    if ($script:EventLog) { Write-RunnerEvent $msg 'ERROR' } else { Write-Host "ERROR: $msg" }
+    if ($script:Interrupted -or $_.Exception -is [System.Management.Automation.PipelineStoppedException]) { exit 3 }
+    exit 2
+} finally {
+    # Reached when Ctrl+C stops the pipeline: 'exit' above is skipped then,
+    # so set the documented exit code explicitly.
+    if ($script:Interrupted) { [System.Environment]::Exit(3) }
+}

@@ -1,0 +1,15 @@
+Reading Buildings
+Reading Green Areas
+GreenAreas: 145995
+Reading Rainfall
+Generating raster 2026-12-19 14:19:39
+Remove excess cells 2026-12-19 14:31:17
+Remove cells within buildings 2026-12-19 14:32:00
+Cells removed within buildings 2026-12-19 14:32:07
+Locate green areas 2026-12-19 14:32:07
+Green areas located 2026-12-19 14:44:41
+Raster Generated 2026-12-19 14:44:43
+Create Simulation Solution 14:44:43
+Simulation Solution Created 14:46:03
+Started writing file R1_C1_T0_0min.rsl at 2026-12-19 14:46:03
+Started writing file R1_C1_T1_5min.rsl at 2026-12-19 15:21:37

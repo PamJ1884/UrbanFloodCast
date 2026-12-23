@@ -1,0 +1,49 @@
+{
+  "_comment": "Mesh-reuse equivalence test for the new CityCAT build on the 400-cell box (EXP_RAIN_QC_01_NewBuild). Work in a COPY of the folder. Rainfall_Data_2.txt and Rainfall_Data_3.txt must be byte-identical copies of Rainfall_Data_1.txt. R1 creates the mesh, R2 reuses it, R3 runs without a mesh flag; compare their outputs with analyse_citycat_performance.py compare-outputs. allow_unvalidated_reuse is true ONLY for this test.",
+  "schema_version": "1.0",
+  "experiment_id": "EXP_RAIN_QC_01_NewBuild_MeshReuseTest",
+  "description": "400-cell flat closed box, 900 s, output every 300 s, new build SHA-256 3259c268...",
+  "working_directory": "C:\\ProgramData\\Water_Blade_Programs\\Pamela\\EXP_RAIN_QC_01_NewBuild_runner_test",
+  "executable": "CityCat.exe",
+  "expected_executable_sha256": "3259c268abd46de5581e2312bf2d281eaae373aeb218c48577a84d68f97aa4e7",
+  "log_root": "citycat_runner_logs",
+  "citycat_log_name": "CityCat_Log.txt",
+  "monitor_interval_seconds": 10,
+  "output_poll_seconds": 2,
+  "output_layout": "auto",
+  "flat_output_directory": ".",
+  "rsl_validation_level": "full",
+  "on_failure": "stop",
+  "console_mode": "redirect",
+  "hash_inputs": true,
+  "min_free_disk_gb": 1,
+  "max_runtime_seconds": 3600,
+  "inputs": {
+    "dem": "Domain_DEM.asc",
+    "buildings": "Buildings.txt",
+    "green_areas": "GreenAreas.txt",
+    "optional": [],
+    "mesh_relevant_optional": [],
+    "spatial_rainfall_files": []
+  },
+  "mesh": {
+    "source": "runner_record",
+    "explicit_mesh_files": [],
+    "compatibility_config_elements": ["BuildingsAlgorithm"],
+    "reuse_validated_for_executable_sha256": [],
+    "allow_unvalidated_reuse": true
+  },
+  "backup": {
+    "enabled": false,
+    "destination": "",
+    "max_file_mb": 512
+  },
+  "analysis": {
+    "python_executable": ""
+  },
+  "runs": [
+    {"run_id": "R1C1_cmesh", "rainfall_id": 1, "config_id": 1, "mesh_mode": "create"},
+    {"run_id": "R2C1_rmesh", "rainfall_id": 2, "config_id": 1, "mesh_mode": "reuse"},
+    {"run_id": "R3C1_nomesh", "rainfall_id": 3, "config_id": 1, "mesh_mode": "none"}
+  ]
+}

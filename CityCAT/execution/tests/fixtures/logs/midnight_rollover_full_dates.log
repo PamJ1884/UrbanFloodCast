@@ -1,0 +1,12 @@
+Generating raster 2026-12-19 23:50:00
+Remove excess cells 2026-12-19 23:51:00
+Remove cells within buildings 2026-12-19 23:52:00
+Cells removed within buildings 2026-12-19 23:53:00
+Locate green areas 2026-12-19 23:53:00
+Green areas located 2026-12-19 23:55:00
+Raster Generated 2026-12-19 23:56:00
+Create Simulation Solution 23:56:00
+Simulation Solution Created 23:57:30
+Started writing file R1_C1_T0_0min.rsl at 2026-12-19 23:57:30
+Started writing file R1_C1_T1_5min.rsl at 2026-12-20 00:02:30
+Started writing file R1_C1_T2_10min.rsl at 2026-12-20 00:07:45
