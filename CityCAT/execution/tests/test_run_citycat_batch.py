@@ -649,6 +649,159 @@ class TestSafeguards(RunnerTestCase):
         self.assertTrue(any("stale lock" in w for w in smeta["preflight"]["warnings"]))
 
 
+class TestMeshProvenance(RunnerTestCase):
+    """EX-CR03: conservative mesh compatibility and provenance."""
+
+    CREATE = {"rainfall_id": 1, "config_id": 1, "mesh_mode": "create"}
+    REUSE2 = {"rainfall_id": 2, "config_id": 1, "mesh_mode": "reuse"}
+
+    def created(self, behaviour: dict | None = None, rainfalls=(1, 2, 3)) -> Path:
+        wd = make_workdir(self.root, rainfalls=rainfalls)
+        self.assertRun(run_runner(write_manifest(wd, [self.CREATE], behaviour)), 0)
+        return wd
+
+    def mesh_record(self, wd: Path) -> dict:
+        return json.loads((wd / "citycat_runner_logs" / "mesh" / "current_mesh.json").read_text())
+
+    def reuse(self, wd: Path, code: int, **over) -> dict:
+        self.assertRun(run_runner(write_manifest(wd, [self.REUSE2], **over)), code)
+        return summary(sessions(wd)[-1])["R2C1"]
+
+    def test_optional_spatial_input_added_removed_modified(self):
+        wd = self.created()
+        rec = self.mesh_record(wd)
+        self.assertEqual(rec["fingerprint"]["inputs"]["friction_coeffs"], "absent")
+        self.assertEqual(rec["fingerprint"]["inputs"]["spatial_green_areas"], "absent")
+        (wd / "FrictionCoeffs.txt").write_text("1\n0.03 4 0 0 0 5 5 5 5 0\n")
+        s = self.reuse(wd, 1)
+        self.assertEqual(s["run_status"], "blocked_mesh_incompatible")
+        self.assertIn("input 'friction_coeffs' added", s["message"])
+        # mesh created WITH the friction file: modifying or removing it blocks reuse
+        for root in ("mod", "rm"):
+            self._td2 = getattr(self, "_td2", [])
+            d = self.root / root
+            d.mkdir()
+            w = make_workdir(d, rainfalls=(1, 2))
+            (w / "FrictionCoeffs.txt").write_text("1\n0.03 4 0 0 0 5 5 5 5 0\n")
+            self.assertRun(run_runner(write_manifest(w, [self.CREATE])), 0)
+            self.assertTrue(self.mesh_record(w)["fingerprint"]["inputs"]["friction_coeffs"].startswith("sha256:"))
+            if root == "mod":
+                (w / "FrictionCoeffs.txt").write_text("1\n0.05 4 0 0 0 5 5 5 5 0\n")
+                self.assertIn("input 'friction_coeffs' differs", self.reuse(w, 1)["message"])
+            else:
+                (w / "FrictionCoeffs.txt").unlink()
+                self.assertIn("input 'friction_coeffs' removed", self.reuse(w, 1)["message"])
+
+    def test_input_modified_after_preflight_blocks_reuse(self):
+        wd = make_workdir(self.root, rainfalls=(1, 2, 3))
+        runs = [self.CREATE, {"rainfall_id": 3, "config_id": 1, "mesh_mode": "none"}, self.REUSE2]
+        m = write_manifest(wd, runs, {"R3": {"touch_files": ["Buildings.txt"]}}, on_failure="continue")
+        self.assertRun(run_runner(m), 1)
+        s = summary(sessions(wd)[-1])
+        self.assertEqual(s["R1C1"]["mesh_status"], "created_valid")
+        self.assertEqual(s["R2C1"]["run_status"], "blocked_mesh_incompatible")
+        self.assertIn("input 'buildings'", s["R2C1"]["message"])
+        self.assertIn("since pre-flight", s["R2C1"]["message"])
+
+    def test_create_with_exit0_but_invalid_outputs_gives_no_valid_record(self):
+        wd = make_workdir(self.root, rainfalls=(1, 2))
+        m = write_manifest(wd, [self.CREATE, self.REUSE2], {"R1": {"wrong_header_time_index": 1}}, on_failure="continue")
+        self.assertRun(run_runner(m), 1)
+        s = summary(sessions(wd)[-1])
+        self.assertEqual((s["R1C1"]["execution_status"], s["R1C1"]["run_status"], s["R1C1"]["mesh_status"]),
+                         ("success", "completed_outputs_invalid", "create_unvalidated"))
+        rec = self.mesh_record(wd)
+        self.assertEqual((rec["status"], rec["create_run_status"]), ("create_unvalidated", "completed_outputs_invalid"))
+        self.assertEqual(s["R2C1"]["run_status"], "blocked_mesh_unavailable")
+        self.assertIn("create_unvalidated", s["R2C1"]["message"])
+
+    def test_quick_validated_create_is_not_a_valid_mesh(self):
+        wd = make_workdir(self.root, rainfalls=(1,))
+        self.assertRun(run_runner(write_manifest(wd, [self.CREATE], rsl_validation_level="quick")), 0)
+        self.assertEqual(self.mesh_record(wd)["status"], "create_unvalidated")
+
+    def test_mesh_modified_during_reuse_invalidates_record(self):
+        wd = make_workdir(self.root, rainfalls=(1, 2, 3))
+        runs = [self.CREATE, self.REUSE2, {"rainfall_id": 3, "config_id": 1, "mesh_mode": "reuse"}]
+        m = write_manifest(wd, runs, {"R2": {"touch_files": ["Domain_DEM.ASC.mod"]}}, on_failure="continue")
+        self.assertRun(run_runner(m), 1)
+        s = summary(sessions(wd)[-1])
+        self.assertEqual(s["R2C1"]["mesh_status"], "reuse_verified_unvalidated_executable;mesh_modified_during_run_record_invalidated")
+        self.assertEqual(self.mesh_record(wd)["status"], "invalidated")
+        self.assertIn("Domain_DEM.ASC.mod rewritten", self.mesh_record(wd)["status_reason"])
+        self.assertEqual(s["R3C1"]["run_status"], "blocked_mesh_unavailable")
+        self.assertIn("invalidated", s["R3C1"]["message"])
+
+    def test_single_mesh_file_and_noflag_run_that_modifies_it(self):
+        beh = {"default": {"mesh_files": ["Domain_DEM.ASC.mod"]}}
+        wd = make_workdir(self.root, rainfalls=(1, 2, 3))
+        runs = [self.CREATE, {"rainfall_id": 2, "config_id": 1, "mesh_mode": "none"}]
+        self.assertRun(run_runner(write_manifest(wd, runs, beh)), 0)
+        rec = self.mesh_record(wd)
+        self.assertEqual([f["name"] for f in rec["mesh_files"]], ["Domain_DEM.ASC.mod"])  # detected, not assumed
+        self.assertEqual(rec["status"], "valid")
+        self.assertEqual(summary(sessions(wd)[-1])["R2C1"]["mesh_status"], "recorded_mesh_unchanged")
+        beh["R3"] = {"touch_files": ["Domain_DEM.ASC.mod"]}
+        self.assertRun(run_runner(write_manifest(wd, [{"rainfall_id": 3, "config_id": 1, "mesh_mode": "none"}], beh)), 0)
+        s = summary(sessions(wd)[-1])["R3C1"]
+        self.assertEqual(s["mesh_status"], "mesh_modified_during_run_record_invalidated")
+        self.assertEqual(self.mesh_record(wd)["status"], "invalidated")
+
+    def test_config_elements_compared_conservatively(self):
+        wd = self.created()
+        cfg = wd / "CityCat_Config_1.txt"
+        cfg.write_text(cfg.read_text().replace("<PermeableAreas>1<", "<PermeableAreas>2<"))
+        s = self.reuse(wd, 1)
+        self.assertEqual(s["run_status"], "blocked_mesh_incompatible")
+        self.assertIn("config element 'PermeableAreas'", s["message"])
+        # run-specific elements never block reuse
+        cfg.write_text(cfg.read_text().replace("<PermeableAreas>2<", "<PermeableAreas>1<").replace(">900<", ">600<"))
+        (wd / "R2C1_SurfaceMaps").exists() and shutil.rmtree(wd / "R2C1_SurfaceMaps")
+        self.assertEqual(self.reuse(wd, 0)["run_status"], "completed_validated")
+        # explicit relaxation is honoured and recorded in the session metadata
+        cfg.write_text(cfg.read_text().replace("<PermeableAreas>1<", "<PermeableAreas>2<"))
+        m = write_manifest(wd, [{"rainfall_id": 3, "config_id": 1, "mesh_mode": "reuse"}],
+                           mesh={"allow_unvalidated_reuse": True, "ignore_config_elements": ["PermeableAreas"]})
+        self.assertRun(run_runner(m), 0)
+        smeta = json.loads((sessions(wd)[-1] / "session_metadata.json").read_text())
+        self.assertEqual(smeta["settings"]["mesh_ignore_config_elements_from_manifest"], ["PermeableAreas"])
+        self.assertIn("PermeableAreas", smeta["settings"]["mesh_ignored_config_elements"])
+
+    def test_explicit_files_require_flag_and_are_hashed_at_first_use(self):
+        wd = make_workdir(self.root, rainfalls=(1, 2))
+        hdr = "ncols 20\nnrows 20\nxllcorner 446340\nyllcorner 129215\ncellsize 5\nNODATA_value -9999\n"
+        (wd / "Domain_DEM.ASC.mod").write_text(hdr)
+        (wd / "GreenAreas.txt.mod").write_text(hdr)
+        files = ["Domain_DEM.ASC.mod", "GreenAreas.txt.mod"]
+        p = run_runner(write_manifest(wd, [{"rainfall_id": 1, "config_id": 1, "mesh_mode": "reuse"}],
+                                      mesh={"source": "explicit_files", "explicit_mesh_files": files}))
+        self.assertRun(p, 2)
+        self.assertIn("requires mesh.allow_unvalidated_reuse", p.stdout)
+        mesh = {"source": "explicit_files", "explicit_mesh_files": files, "allow_unvalidated_reuse": True}
+        self.assertRun(run_runner(write_manifest(wd, [{"rainfall_id": 1, "config_id": 1, "mesh_mode": "reuse"}], mesh=mesh)), 0)
+        er = json.loads((wd / "citycat_runner_logs" / "mesh" / "explicit_mesh_record.json").read_text())
+        self.assertEqual(er["source"], "explicit_files_first_use")
+        self.assertTrue(all(len(f["sha256"]) == 64 for f in er["mesh_files"]))
+        # same size, different content: an existence (or size) check alone would pass
+        (wd / "GreenAreas.txt.mod").write_text(hdr.replace("446340", "446341"))
+        s = self.reuse(wd, 1, mesh=mesh)
+        self.assertEqual(s["run_status"], "blocked_mesh_incompatible")
+        self.assertIn("mesh file content changed: GreenAreas.txt.mod", s["message"])
+
+    def test_spatial_initial_water_level_must_be_declared_for_mesh_runs(self):
+        wd = make_workdir(self.root, rainfalls=(1,))
+        cfg = wd / "CityCat_Config_1.txt"
+        cfg.write_text(cfg.read_text().replace("<PermeableAreas>", '<InitSurfaceWaterElevation set="True" spatial="True">0</InitSurfaceWaterElevation><PermeableAreas>'))
+        p = run_runner(write_manifest(wd, [self.CREATE]), "-ValidateOnly")
+        self.assertRun(p, 2)
+        self.assertIn("inputs.spatial_initial_water_level_files", p.stdout)
+        (wd / "IWL.txt").write_text("1\n")
+        p = run_runner(write_manifest(wd, [self.CREATE], inputs={"spatial_initial_water_level_files": ["IWL.txt"]}), "-ValidateOnly")
+        self.assertRun(p, 0)
+        smeta = json.loads((sessions(wd)[-1] / "session_metadata.json").read_text())
+        self.assertTrue(smeta["mesh_inputs"]["spatial_initial_water_level:IWL.txt"].startswith("sha256:"))
+
+
 VALIDATOR_HELPER = HERE / "validate_table.ps1"
 
 
@@ -1101,7 +1254,10 @@ class TestRunnerOverhead(RunnerTestCase):
             self.assertIn("launch to process exit", s[rid]["wall_clock_source"])
         self.assertGreater(float(s["R1C1"]["mesh_bookkeeping_s"]), 0)
         self.assertGreater(float(s["R2C1"]["mesh_bookkeeping_s"]), 0)
-        self.assertEqual(s["R3C1"]["mesh_bookkeeping_s"], "")
+        # EX-CR03: a no-flag run now verifies the recorded mesh files before and after
+        # the run, so its mesh bookkeeping time is no longer empty (it was in Round 1).
+        self.assertGreater(float(s["R3C1"]["mesh_bookkeeping_s"]), 0)
+        self.assertEqual(s["R3C1"]["mesh_status"], "recorded_mesh_unchanged")
         inv = read_csv(sd / "output_inventory.csv")
         self.assertEqual({r["origin"] for r in inv}, {"created_during_run"})
         acp.analyse_session(sd)

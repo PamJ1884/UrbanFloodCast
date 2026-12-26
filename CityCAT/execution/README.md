@@ -72,8 +72,9 @@ before steps 1–4 pass.
      Windows-only code paths fell back; record this;
    * `mesh_status` of R1 is `created_valid`, and
      `citycat_runner_logs/mesh/current_mesh.json` lists the mesh files the
-     **new** build actually writes. Only the legacy build's files are known
-     (see [Mesh handling](#mesh-handling)).
+     **new** build actually writes (on the flat box only
+     `Domain_DEM.ASC.mod`, see [Mesh handling](#mesh-handling)); R3 (no
+     flag) has `mesh_status = recorded_mesh_unchanged`.
 3. **Mesh-reuse equivalence.** `EXP_RAIN_QC_01_NewBuild` runs 900 s with an
    output every 300 s, so each run must have exactly 4 outputs (T0–T3) of
    400 cells (20 × 20), plus the max-depth file. From the test folder:
@@ -88,11 +89,29 @@ before steps 1–4 pass.
    whether CityCAT can write slightly negative depths. If the result is
    DIFFERENT only because of small differences, do not raise the tolerance
    to make it pass: record the differences and decide explicitly.
-   Compare the CityCAT logs of R1 and R2 as well. They show what `-rmesh`
-   skips, which the timing analysis needs to label the mesh phase. Only if
-   reuse is **EQUAL**, add the new build's SHA-256 to
-   `mesh.reuse_validated_for_executable_sha256` in production manifests and
-   remove `allow_unvalidated_reuse`.
+   Compare the CityCAT logs of R1 and R2 as well. On the flat box
+   (2026-12-26) they had the same stage lines in all three modes, so the log
+   does **not** show whether `-rmesh` read the mesh file.
+
+   **The flat-box EQUAL result is not enough to validate reuse.** Before
+   adding the build's SHA-256 to `mesh.reuse_validated_for_executable_sha256`
+   (never in an example or default), also:
+   * repeat steps 2–3 on a **small case with relief, buildings, green areas
+     and spatial friction** (`FrictionCoeffs.txt`), so that the mesh carries
+     everything the production runs use: R1 `-cmesh` vs R2 `-rmesh` vs R3 no
+     flag must be EQUAL with zero tolerance, and `current_mesh.json` shows
+     which files that build writes when green areas exist;
+   * run two **manual negative controls** on that case, outside the runner
+     (plain `CityCat.exe` in a scratch copy):
+     (a) `-rmesh` with the mesh file(s) removed, and
+     (b) `-rmesh` with a mesh made from a **different DEM** (e.g. create the
+     mesh with the DEM raised by 1 m, then restore the original DEM and
+     reuse).
+     If (a) still runs and (b) gives the same results as a correct mesh,
+     `-rmesh` does not read the mesh file (or regenerates it) and reuse
+     brings no saving; if (a) fails and (b) differs, `-rmesh` reads the file.
+   Record the result in the README before changing any production manifest,
+   and keep `allow_unvalidated_reuse` only for these tests.
 4. **Boulder smoke test (BLD-SMK01).** In
    `C:\ProgramData\Water_Blade_Programs\Pamela\BLD_SMK01_GlobalFriction`, use
    one run, `rainfall_id 1`, `config_id 1`, `mesh_mode create` and
@@ -136,10 +155,12 @@ the manifest's folder.
 | `inputs.dem`, `.buildings`, `.green_areas` | `Domain_DEM.asc`, `Buildings.txt`, `GreenAreas.txt` | required unless set to `null` |
 | `inputs.optional` | `[]` | further files that must exist and be non-empty (e.g. `FrictionCoeffs.txt`) |
 | `inputs.mesh_relevant_optional` | `[]` | optional files that also enter the mesh fingerprint |
-| `inputs.spatial_rainfall_files` | `[]` | required if the config sets `RainfallData spatial="True"` |
-| `mesh.source` | `runner_record` | `runner_record` or `explicit_files` |
-| `mesh.explicit_mesh_files` | `[]` | your explicit mesh file list (for `explicit_files`) |
-| `mesh.compatibility_config_elements` | `["BuildingsAlgorithm"]` | config elements that must match the mesh's creation config |
+| `inputs.spatial_rainfall_files` | `[]` | required if the config sets `RainfallData spatial="True"`; enter the mesh fingerprint |
+| `inputs.spatial_initial_water_level_files` | `[]` | required for mesh runs if the config sets `InitSurfaceWaterElevation spatial="True"`; enter the mesh fingerprint |
+| `mesh.source` | `runner_record` | `runner_record`, or `explicit_files` (experimental only: requires `allow_unvalidated_reuse`) |
+| `mesh.explicit_mesh_files` | `[]` | your explicit mesh file list (for `explicit_files`), hashed at first use |
+| `mesh.additional_inputs` | `[]` | further files the runner cannot infer that must enter the mesh fingerprint |
+| `mesh.ignore_config_elements` | `[]` | config elements to leave out of the mesh comparison **in addition to** `SimulationRunTime`, `OutputFrequency`, `RainfallData`; recorded in `session_metadata.json`. Relax only with evidence (`compatibility_config_elements` is obsolete and ignored) |
 | `mesh.reuse_validated_for_executable_sha256` | `[]` | executables for which `-rmesh` passed the equivalence test |
 | `mesh.allow_unvalidated_reuse` | `false` | permit `-rmesh` anyway (equivalence test only) |
 | `backup.enabled`, `.destination`, `.max_file_mb` | off, –, 512 | copy session logs and metadata to an existing folder |
@@ -332,29 +353,52 @@ hydrodynamically valid run can have unusable timings and vice versa.
 
 ## Mesh handling
 
-**Evidence.** In the Stockbridge Phase 2 folder (legacy build, SHA-256
-`0e06f7c0…`), the R1 run at 19:06 created `Domain_DEM.ASC.mod` (an ESRI ASCII
-grid with the DEM header), `GreenAreas.txt.mod` and `GreenAreas.txt.mod.csv`.
-The `-rmesh` runs R2–R100, up to 20:14, left their timestamps unchanged. No
-evidence exists yet for the new build (`3259c268…`). The runner therefore
-never assumes file names:
+**Evidence.**
+* Legacy build (SHA-256 `0e06f7c0…`), Stockbridge Phase 2: R1 `-cmesh`
+  created `Domain_DEM.ASC.mod` (an ESRI ASCII grid with the DEM header),
+  `GreenAreas.txt.mod` and `GreenAreas.txt.mod.csv`; the `-rmesh` runs
+  R2–R100 left their timestamps unchanged.
+* New build 7.7.19.9426 (`3259c268…`), BLADES, 400-cell flat box without
+  buildings or green areas (2026-12-26): `-cmesh` created **only**
+  `Domain_DEM.ASC.mod`; `-rmesh` and no-flag runs did not change its size or
+  last-write time; R1 vs R2 and R1 vs R3 were EQUAL with zero tolerance
+  including max-depth; the log had the same stage lines in all three modes.
+  What the new build writes when green areas exist, and whether `-rmesh`
+  reads the mesh file at all, is **not** established.
+* The apparent `-rmesh` speed-up in `wall_clock_s` on that box was a launch
+  artefact (`Start-Process` took 0.6–2.4 s; process runtimes were
+  1.17, 0.14 and 0.12 s).
 
-* **`mesh_mode: create`** (`-cmesh`): the current mesh record is archived
-  first. After a successful run, the record lists every top-level file the run
-  created or modified, excluding outputs, the log, the lock, the config,
-  rainfall and declared inputs, with size and SHA-256. It also stores the
-  fingerprint used to create the mesh: executable SHA-256, DEM/Buildings/
-  GreenAreas SHA-256 (plus `mesh_relevant_optional`) and the values of
-  `compatibility_config_elements`. If no file changed, the record status is
-  `no_mesh_files_detected` and reuse is blocked.
-* **`mesh_mode: reuse`** (`-rmesh`) is allowed only if the executable is
-  listed in `reuse_validated_for_executable_sha256` (or
-  `allow_unvalidated_reuse`). It also requires the record (or your
-  `explicit_mesh_files`) to exist and every mesh file to be present,
-  non-empty and unchanged (size and SHA-256). The fingerprint must match, no
-  input may be newer than the mesh files, and any mesh file that starts with
-  an ASCII grid header must match the DEM grid. After the run, a rewritten
-  mesh file is flagged.
+The runner therefore applies conservative rules:
+
+| Rule | Basis |
+|---|---|
+| Mesh files are what the create run wrote (new or modified top-level files), never a fixed list; `GreenAreas.txt.mod` is not assumed | established (legacy and new build write different sets) |
+| `-rmesh` and no-flag runs must not change the mesh files (size, last-write time); if they do, the record becomes `invalidated` and reuse is blocked until a new create run | established for the flat box (new build) and Stockbridge (legacy); enforced always |
+| Reuse requires the executable SHA-256 in `reuse_validated_for_executable_sha256` (or `allow_unvalidated_reuse` for tests) | conservative assumption: `-rmesh` reading the mesh is not established |
+| Mesh fingerprint covers DEM, buildings, green areas, `FrictionCoeffs.txt`, `Spatial_GreenAreas.txt` (by name, present or absent), spatial rainfall and spatial initial water-level files, `mesh_relevant_optional` and `mesh.additional_inputs`; adding, removing or modifying any blocks reuse | conservative assumption: which inputs the mesh depends on is not established |
+| All config elements except `SimulationRunTime`, `OutputFrequency`, `RainfallData` must equal the creation config (relax only with `mesh.ignore_config_elements`) | conservative assumption (e.g. whether `PermeableAreas` or `FrictionCoefficients` affect the mesh is unknown) |
+| Inputs are re-hashed immediately before each reuse launch; any change since pre-flight or since creation blocks reuse | conservative |
+| A mesh record is `valid` only if the create run reached `completed_validated` (full validation) and its inputs did not change during the run; otherwise `create_unvalidated` (reuse blocked) | conservative |
+| A mesh file that starts with an ESRI ASCII header must match the DEM grid; no input may be newer than a mesh file | established for `Domain_DEM.ASC.mod` (both builds write the DEM header) |
+
+* **`mesh_mode: create`** (`-cmesh`): the current record is archived first.
+  After the run the record lists the files written (size, last-write time,
+  SHA-256) and the fingerprint (executable SHA-256, input state, compared
+  config elements, ignored elements), with `create_run_status` and
+  `status`: `valid`, `create_unvalidated` or `no_mesh_files_detected`.
+* **`mesh_mode: reuse`** (`-rmesh`): the gate above, then every recorded mesh
+  file must exist, be non-empty and have the recorded size and SHA-256.
+  After the run, mesh files are compared again (size, last-write time); a
+  change invalidates the record.
+* **`mesh_mode: none`**: when a valid record exists, its mesh files are
+  checked before and after the run in the same way (`mesh_status =
+  recorded_mesh_unchanged`, or `mesh_modified_during_run_record_invalidated`).
+* **`mesh.source = explicit_files`** (experimental testing only, requires
+  `allow_unvalidated_reuse`): the listed files are hashed at first use into
+  `mesh/explicit_mesh_record.json` together with the fingerprint, verified
+  (SHA-256, fingerprint) at every later use and checked after each run. An
+  existence check alone is never sufficient.
 
 ## Safeguards
 
@@ -529,7 +573,7 @@ Executed on 2026-12-19 (Round 1 corrections re-run on 2026-12-22, Round 1.1, 1.2
 | Test | Where | Result |
 |---|---|---|
 | `test_analyse_citycat_performance.py` (54 tests: phases, midnight rollover with full and time-only dates, incomplete runs, missing entries, invalid timestamps, non-monotonic and duplicate entries, 60/90 s frequencies, stale and mismatched logs, unrecognised events, write/solver estimates, schema, session reconciliation; Round 1: output comparison incl. header-only, NaN/negative depth, truncated, duplicate/unexpected indices, malformed rows, overflow, Windows non-finite tokens, max-depth, tolerances, 400-cell case; timing QC incl. exclusion of other-run entries, stale/non-monotonic/UTC-offset/missing log, negative estimates, provenance; Round 1.1: max-depth row count vs RSL and `--expected-cells`, max-depth missing in both and `--no-max-depth`, coordinate set vs T0 for RSL and max-depth, same-directory refusal) | Linux | 54/54 pass |
-| `test_run_citycat_batch.py` (63 tests, mock CityCAT: create/reuse, variable frequency, flat/legacy, quick/full, validate-only, backup, exit codes, missing/empty/invalid/NaN outputs, crash, timeout, launch failure, duplicate IDs, missing inputs, executable hash, no-overwrite, stale log, mesh reuse gating and incompatibility, explicit mesh files, concurrent runner, SIGINT, SIGKILL and stale-lock recovery, CSV schema; Round 1: existing unverified/previously validated outputs, changed outputs or config after validation, failed-run leftovers, pre-existing max-depth file, `-ValidateOnly` skip/block report, old registry schema, overhead columns; Round 1.1: changed DEM, changed green areas, input hashes unavailable, quick validation then full; Round 2 EX-CR01: compiled row validator (15 non-finite/overflow tokens, 8 malformed-row kinds, negative depth vs tolerance, off-grid, outside extent, duplicates, reordered rows, max-depth cell set, ≥ 200 MB file with memory bound and throughput), full validation through the runner (interior malformed rows, interior non-finite and overflow, negative depth beyond/within tolerance, off-grid/outside/duplicate/reordered coordinates, max-depth missing/malformed/inconsistent, expected_active_cells, duplicate and unexpected indices, DEM required, interrupted run quick only)) | Linux, **pwsh 7.7.1** | 63/63 pass |
+| `test_run_citycat_batch.py` (72 tests, mock CityCAT: create/reuse, variable frequency, flat/legacy, quick/full, validate-only, backup, exit codes, missing/empty/invalid/NaN outputs, crash, timeout, launch failure, duplicate IDs, missing inputs, executable hash, no-overwrite, stale log, mesh reuse gating and incompatibility, explicit mesh files, concurrent runner, SIGINT, SIGKILL and stale-lock recovery, CSV schema; Round 1: existing unverified/previously validated outputs, changed outputs or config after validation, failed-run leftovers, pre-existing max-depth file, `-ValidateOnly` skip/block report, old registry schema, overhead columns; Round 1.1: changed DEM, changed green areas, input hashes unavailable, quick validation then full; Round 2 EX-CR01: compiled row validator (15 non-finite/overflow tokens, 8 malformed-row kinds, negative depth vs tolerance, off-grid, outside extent, duplicates, reordered rows, max-depth cell set, ≥ 200 MB file with memory bound and throughput), full validation through the runner (interior malformed rows, interior non-finite and overflow, negative depth beyond/within tolerance, off-grid/outside/duplicate/reordered coordinates, max-depth missing/malformed/inconsistent, expected_active_cells, duplicate and unexpected indices, DEM required, interrupted run quick only); EX-CR03: optional spatial input added/removed/modified, input modified after pre-flight, create with exit 0 but invalid outputs, quick-validated create, mesh modified during reuse, single mesh file and a no-flag run that modifies it, conservative config comparison and recorded relaxation, explicit files flag and first-use hashing, spatial initial water level declaration) | Linux, **pwsh 7.7.1** | 72/72 pass |
 | `compare-outputs` and `log` on real CityCAT outputs of the 400-cell infiltration box (`03_experiments/CityCAT_Box_exp/citycat_infiltration_test`, 7200 s / 60 s, 121 outputs; read only) | Linux | R1C1 vs a byte copy EQUAL (121 × 400 + max-depth, max-depth cells = T0 cells); same directory refused (exit 2); C1 vs C2 DIFFERENT; `--expected-cells 399` DIFFERENT; log `timing_qc_status = ok` |
 | PSScriptAnalyzer 1.25.0 `PSUseCompatibleSyntax` (5.1), `PSUseCompatibleCommands` / `PSUseCompatibleTypes` (profile `win-48_x64_10.0.17763.0_5.1…framework`) | Linux, static | no findings (the rules were confirmed to flag `??`, `-AsHashtable` and `Path.GetRelativePath`) |
 | `CityCatTableValidator.cs` compiled with Roslyn under C# 5 language rules (the C# version of Windows PowerShell 5.1 `Add-Type`) | Linux, static | 0 diagnostics (control with C# 6 features rejected) |
@@ -602,10 +646,13 @@ $env:CITYCAT_TEST_PWSH="powershell.exe"; python -m unittest discover -s CityCAT\
 * Mesh detection only looks at top-level files in the working folder. If
   `-cmesh` does not rewrite mesh files that already exist, nothing is detected
   and reuse is blocked. Start mesh creation from a clean folder.
-* Mesh compatibility compares DEM, Buildings, GreenAreas, the executable and
-  `BuildingsAlgorithm`. Whether other config elements (e.g. `PermeableAreas`)
-  affect the mesh is not established; add them to
-  `compatibility_config_elements` to be strict.
+* Whether `-rmesh` reads the mesh file at all is not established (see the
+  acceptance procedure for the negative controls). Spatial input file names
+  other than `FrictionCoeffs.txt` and `Spatial_GreenAreas.txt` cannot be
+  inferred from the config: declare them (`spatial_rainfall_files`,
+  `spatial_initial_water_level_files`, `mesh.additional_inputs`).
+* Mesh inputs are re-hashed before each reuse launch (about 3–5 s for the
+  1.1 GB Boulder DEM).
 * Full-validation throughput under Windows PowerShell 5.1 / .NET Framework
   is not measured (150 MB/s on Linux, pwsh 7.7.1). `quick` checks only the
   header, first and last row and cannot detect problems in interior rows.

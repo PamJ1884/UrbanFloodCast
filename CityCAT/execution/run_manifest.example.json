@@ -29,12 +29,14 @@
     "green_areas": "GreenAreas.txt",
     "optional": [],
     "mesh_relevant_optional": [],
-    "spatial_rainfall_files": []
+    "spatial_rainfall_files": [],
+    "spatial_initial_water_level_files": []
   },
   "mesh": {
     "source": "runner_record",
     "explicit_mesh_files": [],
-    "compatibility_config_elements": ["BuildingsAlgorithm"],
+    "additional_inputs": [],
+    "ignore_config_elements": [],
     "reuse_validated_for_executable_sha256": [],
     "allow_unvalidated_reuse": true
   },

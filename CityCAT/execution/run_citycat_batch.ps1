@@ -685,15 +685,110 @@ function Compare-DirSnapshot {
     return , $changes
 }
 
-function Get-MeshFingerprint {
+function Get-MeshInputState {
+    <# Current state of every mesh-relevant input: 'sha256:<hex>' when the
+       file exists, 'absent' otherwise, so that adding or removing an
+       optional input changes the fingerprint as well as modifying one.
+       Hashes are always recomputed (never cached). #>
+    param($Ctx)
+    $state = [ordered]@{}
+    foreach ($in in $Ctx.MeshInputSpecs) {
+        if ($in.declared_null) { $state[$in.key] = 'declared_null'; continue }
+        if (Test-Path -LiteralPath $in.path -PathType Leaf) { $state[$in.key] = 'sha256:' + (Get-Sha256 $in.path) }
+        else { $state[$in.key] = 'absent' }
+    }
+    return $state
+}
+
+function Get-MeshConfigElements {
+    <# Every top-level config element except the run-specific ones
+       (SimulationRunTime, OutputFrequency, RainfallData) and any listed in
+       mesh.ignore_config_elements (recorded in session metadata). #>
     param($Ctx, $Config)
     $cfg = [ordered]@{}
-    foreach ($el in $Ctx.MeshConfigElements) { $cfg[$el] = [string](Get-Prop $Config.element_values $el '') }
-    return [ordered]@{
-        executable_sha256 = $Ctx.ExeSha
-        inputs            = $Ctx.MeshInputHashes
-        config_elements   = $cfg
+    foreach ($k in @($Config.element_values.Keys | Sort-Object)) {
+        if ($Ctx.MeshIgnoredConfigElements -contains $k) { continue }
+        $cfg[$k] = [string]$Config.element_values[$k]
     }
+    return $cfg
+}
+
+function Get-MeshFingerprint {
+    param($Ctx, $Config, $InputState)
+    if ($null -eq $InputState) { $InputState = $Ctx.MeshInputState }
+    return [ordered]@{
+        executable_sha256        = $Ctx.ExeSha
+        inputs                   = $InputState
+        config_elements          = Get-MeshConfigElements $Ctx $Config
+        ignored_config_elements  = $Ctx.MeshIgnoredConfigElements
+    }
+}
+
+function Compare-MeshState {
+    <# Reasons why two key -> value maps differ, naming added, removed and
+       modified keys. #>
+    param($Want, $Have, [string]$What, [string]$Since, [string[]]$Ignore = @())
+    $reasons = @()
+    $keys = @(@($Want.Keys) + @(Get-PropNames $Have) | Select-Object -Unique)
+    foreach ($k in $keys) {
+        if ($Ignore -contains $k) { continue }
+        $w = Get-Prop $Want $k; $h = Get-Prop $Have $k
+        if ($w -eq $h) { continue }
+        if ($null -eq $h -or $h -eq 'absent') { $reasons += "$What '$k' added (or not recorded) $Since" }
+        elseif ($null -eq $w -or $w -eq 'absent') { $reasons += "$What '$k' removed $Since" }
+        else { $reasons += "$What '$k' differs from the one used to create the mesh ($Since)" }
+    }
+    return $reasons
+}
+
+function Get-PropNames {
+    param($Object)
+    if ($null -eq $Object) { return @() }
+    if ($Object -is [System.Collections.IDictionary]) { return @($Object.Keys) }
+    return @($Object.PSObject.Properties | ForEach-Object { $_.Name })
+}
+
+function Get-MeshFileState {
+    <# size, last-write ticks and SHA-256 of mesh files in the working directory. #>
+    param($Ctx, [string[]]$Names, [switch]$NoHash)
+    $list = @()
+    foreach ($n in $Names) {
+        $path = [System.IO.Path]::Combine($Ctx.WorkDir, $n)
+        if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { $list += [ordered]@{ name = $n; exists = $false }; continue }
+        $len = (New-Object System.IO.FileInfo($path)).Length
+        $ticks = [System.IO.File]::GetLastWriteTimeUtc($path).Ticks
+        $sha = $null
+        if (-not $NoHash) { $sha = Get-Sha256 $path }
+        $list += [ordered]@{ name = $n; exists = $true; size_bytes = $len; mtime_ticks = $ticks
+            last_write_utc = (New-Object System.DateTime($ticks, [System.DateTimeKind]::Utc)).ToString('o'); sha256 = $sha }
+    }
+    return $list
+}
+
+function Set-MeshRecordStatus {
+    <# Marks a mesh record (runner or explicit-files record) e.g. invalidated;
+       an archived copy keeps the history. #>
+    param($Ctx, [string]$Path, [string]$Status, [string]$Reason, [string]$RunId)
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return }
+    $rec = Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json
+    $rec.status = $Status
+    $rec | Add-Member -NotePropertyName status_changed_utc -NotePropertyValue ((Get-Date).ToUniversalTime().ToString('o')) -Force
+    $rec | Add-Member -NotePropertyName status_reason -NotePropertyValue $Reason -Force
+    $rec | Add-Member -NotePropertyName status_changed_by -NotePropertyValue ("{0}/{1}" -f $Ctx.SessionId, $RunId) -Force
+    Write-JsonFile $Path $rec
+    Copy-Item -LiteralPath $Path -Destination ([System.IO.Path]::Combine($Ctx.MeshDir, ('{0}_{1}_{2}_{3}' -f $Status, $Ctx.SessionId, $RunId, [System.IO.Path]::GetFileName($Path)))) -Force
+    Write-RunnerEvent "${RunId}: mesh record $([System.IO.Path]::GetFileName($Path)) set to '$Status': $Reason" 'WARN'
+}
+
+function Get-ActiveMeshRecord {
+    <# The record whose mesh files a run may touch: the runner record or the
+       explicit-files record, whichever applies. Returns @{ path; record } or $null. #>
+    param($Ctx)
+    $path = $Ctx.MeshRecordPath
+    if ($Ctx.MeshSource -eq 'explicit_files') { $path = $Ctx.ExplicitMeshRecordPath }
+    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { return $null }
+    $rec = Get-Content -LiteralPath $path -Raw | ConvertFrom-Json
+    return @{ path = $path; record = $rec }
 }
 
 function Test-AsciiHeaderMatch {
@@ -711,59 +806,81 @@ function Test-AsciiHeaderMatch {
 }
 
 function Test-MeshReuse {
+    <# Conservative -rmesh gate. Re-hashes every mesh-relevant input
+       immediately before the launch and blocks if anything changed since
+       pre-flight or since mesh creation (inputs added, removed or modified,
+       config elements, executable, mesh files). #>
     param($Ctx, $Config)
-    $res = [ordered]@{ ok = $false; status = ''; source = $Ctx.MeshSource; reasons = @(); files = @(); record = $null }
+    $res = [ordered]@{ ok = $false; status = ''; source = $Ctx.MeshSource; reasons = @(); files = @(); record = $null; first_use = $false; input_state = $null }
     $validated = @($Ctx.ReuseValidatedHashes) -contains $Ctx.ExeSha
     if (-not $validated -and -not $Ctx.AllowUnvalidatedReuse) {
         $res.status = 'blocked_reuse_not_validated'
         $res.reasons += 'mesh reuse has not been validated for this executable SHA-256; add it to mesh.reuse_validated_for_executable_sha256 after the reuse-equivalence test, or set mesh.allow_unvalidated_reuse for that test only'
         return $res
     }
-    $files = @()
+    $now = Get-MeshInputState $Ctx
+    $res.input_state = $now
+    $res.reasons += Compare-MeshState $now $Ctx.MeshInputState 'input' 'since pre-flight'
+    $want = Get-MeshFingerprint $Ctx $Config $now
+    $names = @()
+    $recFiles = @{}
     if ($Ctx.MeshSource -eq 'explicit_files') {
+        # Experimental only: hashed at first use, verified at every later use and after each run.
         if (@($Ctx.ExplicitMeshFiles).Count -eq 0) { $res.status = 'blocked_mesh_unavailable'; $res.reasons += 'mesh.source is explicit_files but mesh.explicit_mesh_files is empty'; return $res }
-        foreach ($n in $Ctx.ExplicitMeshFiles) { $files += @{ name = $n; size = $null; sha256 = $null } }
-        $res.record = 'explicit_files'
+        $names = @($Ctx.ExplicitMeshFiles)
+        $res.record = $Ctx.ExplicitMeshRecordPath
+        $rec = $null
+        if (Test-Path -LiteralPath $Ctx.ExplicitMeshRecordPath -PathType Leaf) { $rec = Get-Content -LiteralPath $Ctx.ExplicitMeshRecordPath -Raw | ConvertFrom-Json }
+        $sameList = $false
+        if ($rec) { $sameList = ((@(@($rec.mesh_files) | ForEach-Object { $_.name }) | Sort-Object) -join '|') -eq ((@($names) | Sort-Object) -join '|') }
+        if (-not $rec -or -not $sameList) {
+            $res.first_use = $true
+        } else {
+            if ((Get-Prop $rec 'status') -ne 'valid') { $res.status = 'blocked_mesh_unavailable'; $res.reasons += "explicit mesh record status is '$(Get-Prop $rec 'status')' ($(Get-Prop $rec 'status_reason'))"; return $res }
+            foreach ($f in @($rec.mesh_files)) { $recFiles[$f.name] = $f }
+            $have = Get-Prop $rec 'fingerprint'
+            if ((Get-Prop $have 'executable_sha256') -ne $want.executable_sha256) { $res.reasons += 'explicit mesh files were first used with a different executable' }
+            $res.reasons += Compare-MeshState $want.inputs (Get-Prop $have 'inputs') 'input' 'since the explicit mesh files were first used'
+            $res.reasons += Compare-MeshState $want.config_elements (Get-Prop $have 'config_elements') 'config element' 'since the explicit mesh files were first used' $Ctx.MeshIgnoredConfigElements
+        }
     } else {
         if (-not (Test-Path -LiteralPath $Ctx.MeshRecordPath)) {
             $res.status = 'blocked_mesh_unavailable'
-            $res.reasons += "no mesh record at $($Ctx.MeshRecordPath); run a mesh_mode=create run first or use mesh.source=explicit_files"
+            $res.reasons += "no mesh record at $($Ctx.MeshRecordPath); run a mesh_mode=create run first"
             return $res
         }
         $rec = Get-Content -LiteralPath $Ctx.MeshRecordPath -Raw | ConvertFrom-Json
         $res.record = $Ctx.MeshRecordPath
-        if ((Get-Prop $rec 'status') -ne 'valid') { $res.status = 'blocked_mesh_unavailable'; $res.reasons += "mesh record status is '$(Get-Prop $rec 'status')'"; return $res }
-        foreach ($f in @(Get-Prop $rec 'mesh_files' @())) { $files += @{ name = $f.name; size = $f.size_bytes; sha256 = $f.sha256 } }
-        if ($files.Count -eq 0) { $res.status = 'blocked_mesh_unavailable'; $res.reasons += 'mesh record lists no files'; return $res }
-        $want = Get-MeshFingerprint $Ctx $Config
+        if ((Get-Prop $rec 'status') -ne 'valid') { $res.status = 'blocked_mesh_unavailable'; $res.reasons += "mesh record status is '$(Get-Prop $rec 'status')' $(Get-Prop $rec 'status_reason' '')".Trim(); return $res }
+        foreach ($f in @(Get-Prop $rec 'mesh_files' @())) { $names += $f.name; $recFiles[$f.name] = $f }
+        if ($names.Count -eq 0) { $res.status = 'blocked_mesh_unavailable'; $res.reasons += 'mesh record lists no files'; return $res }
         $have = Get-Prop $rec 'fingerprint'
         if ((Get-Prop $have 'executable_sha256') -ne $want.executable_sha256) { $res.reasons += 'mesh was created by a different executable' }
-        foreach ($k in $want.inputs.Keys) {
-            $hv = Get-Prop (Get-Prop $have 'inputs') $k
-            if ($hv -ne $want.inputs[$k]) { $res.reasons += "input '$k' differs from the one used to create the mesh" }
-        }
-        foreach ($k in $want.config_elements.Keys) {
-            $hv = Get-Prop (Get-Prop $have 'config_elements') $k
-            if ($hv -ne $want.config_elements[$k]) { $res.reasons += "config element <$k> differs from the one used to create the mesh" }
-        }
+        $res.reasons += Compare-MeshState $want.inputs (Get-Prop $have 'inputs') 'input' 'since mesh creation'
+        $res.reasons += Compare-MeshState $want.config_elements (Get-Prop $have 'config_elements') 'config element' 'since mesh creation' $Ctx.MeshIgnoredConfigElements
     }
     $inputTimes = @()
-    foreach ($p in $Ctx.MeshInputPaths) { $inputTimes += (Get-Item -LiteralPath $p).LastWriteTimeUtc }
-    foreach ($f in $files) {
-        $path = [System.IO.Path]::Combine($Ctx.WorkDir, $f.name)
-        if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { $res.reasons += "mesh file missing: $($f.name)"; continue }
-        $fi = Get-Item -LiteralPath $path
-        if ($fi.Length -eq 0) { $res.reasons += "mesh file empty: $($f.name)" }
-        if ($null -ne $f.size -and $fi.Length -ne [int64]$f.size) { $res.reasons += "mesh file size changed: $($f.name)" }
-        if ($null -ne $f.sha256) {
-            if ((Get-Sha256 $path) -ne $f.sha256) { $res.reasons += "mesh file content changed: $($f.name)" }
+    foreach ($in in $Ctx.MeshInputSpecs) { if (-not $in.declared_null -and (Test-Path -LiteralPath $in.path -PathType Leaf)) { $inputTimes += [System.IO.File]::GetLastWriteTimeUtc($in.path) } }
+    foreach ($f in (Get-MeshFileState $Ctx $names)) {
+        if (-not $f.exists) { $res.reasons += "mesh file missing: $($f.name)"; continue }
+        if ($f.size_bytes -eq 0) { $res.reasons += "mesh file empty: $($f.name)" }
+        if ($recFiles.ContainsKey($f.name)) {
+            $rf = $recFiles[$f.name]
+            if ($null -ne (Get-Prop $rf 'size_bytes') -and $f.size_bytes -ne [int64]$rf.size_bytes) { $res.reasons += "mesh file size changed: $($f.name)" }
+            if ((Get-Prop $rf 'sha256') -and $f.sha256 -ne $rf.sha256) { $res.reasons += "mesh file content changed: $($f.name)" }
         }
-        foreach ($t in $inputTimes) { if ($t -gt $fi.LastWriteTimeUtc) { $res.reasons += "an input file is newer than mesh file $($f.name)"; break } }
-        $hm = Test-AsciiHeaderMatch $path $Ctx.DemHeader
+        foreach ($t in $inputTimes) { if ($t.Ticks -gt $f.mtime_ticks) { $res.reasons += "an input file is newer than mesh file $($f.name)"; break } }
+        $hm = Test-AsciiHeaderMatch ([System.IO.Path]::Combine($Ctx.WorkDir, $f.name)) $Ctx.DemHeader
         if ($hm) { $res.reasons += "$($f.name): $hm" }
-        $res.files += @{ name = $f.name; size_bytes = $fi.Length; last_write_utc = $fi.LastWriteTimeUtc.ToString('o'); mtime_ticks = $fi.LastWriteTimeUtc.Ticks }
+        $res.files += $f
     }
     if ($res.reasons.Count -gt 0) { $res.status = 'blocked_mesh_incompatible'; return $res }
+    if ($res.first_use) {
+        Write-JsonFile $Ctx.ExplicitMeshRecordPath ([ordered]@{
+            status = 'valid'; source = 'explicit_files_first_use'; created_utc = (Get-Date).ToUniversalTime().ToString('o')
+            session_id = $Ctx.SessionId; detection = 'listed in mesh.explicit_mesh_files; hashed at first use (experimental testing only)'
+            mesh_files = $res.files; fingerprint = $want })
+    }
     $res.ok = $true
     if ($Ctx.MeshSource -eq 'explicit_files') { $res.status = 'reuse_explicit_files_checked' } else { $res.status = 'reuse_verified' }
     if (-not $validated) { $res.status += '_unvalidated_executable' }
@@ -771,25 +888,39 @@ function Test-MeshReuse {
 }
 
 function Save-MeshRecord {
-    param($Ctx, $Run, $Config, $Changes, [string[]]$ExcludeNames)
-    $files = @()
+    <# Mesh files are what the create run wrote (new or modified top-level
+       files), never a fixed list. Status 'valid' only for a create run that
+       reached completed_validated (full validation) with its inputs unchanged
+       during the run; otherwise 'create_unvalidated', which blocks reuse. #>
+    param($Ctx, $Run, $Config, $Changes, [string[]]$ExcludeNames, [string]$RunStatus)
+    $names = @()
     foreach ($c in $Changes) {
         if ($c.change -eq 'deleted') { continue }
         if ($Ctx.InputNames -contains $c.name -or $ExcludeNames -contains $c.name) { continue }
-        $path = [System.IO.Path]::Combine($Ctx.WorkDir, $c.name)
-        $fi = Get-Item -LiteralPath $path
-        $files += [ordered]@{ name = $c.name; change = $c.change; size_bytes = $fi.Length; sha256 = (Get-Sha256 $path); last_write_utc = $fi.LastWriteTimeUtc.ToString('o') }
+        $names += $c.name
     }
-    $status = 'valid'
-    if ($files.Count -eq 0) { $status = 'no_mesh_files_detected' }
+    $files = @(Get-MeshFileState $Ctx $names)
+    foreach ($f in $files) {
+        $fn = $f.name
+        $f.change = @($Changes | Where-Object { $_.name -eq $fn })[0].change
+    }
+    $now = Get-MeshInputState $Ctx
+    $changedDuring = @(Compare-MeshState $now $Ctx.MeshInputState 'input' 'during the create run')
+    $status = 'valid'; $reason = ''
+    if ($files.Count -eq 0) { $status = 'no_mesh_files_detected'; $reason = 'the create run wrote no new or modified top-level file' }
+    elseif ($RunStatus -ne 'completed_validated') { $status = 'create_unvalidated'; $reason = "create run status is $RunStatus (only completed_validated with full validation gives a valid mesh)" }
+    elseif ($changedDuring.Count -gt 0) { $status = 'create_unvalidated'; $reason = ($changedDuring -join '; ') }
     $rec = [ordered]@{
-        status         = $status
-        created_utc    = (Get-Date).ToUniversalTime().ToString('o')
-        session_id     = $Ctx.SessionId
-        run_id         = $Run.run_id
-        detection      = 'new or modified top-level files in the working directory during the -cmesh run, excluding outputs, the CityCAT log, the lock file and declared inputs'
-        mesh_files     = $files
-        fingerprint    = Get-MeshFingerprint $Ctx $Config
+        status            = $status
+        status_reason     = $reason
+        created_utc       = (Get-Date).ToUniversalTime().ToString('o')
+        session_id        = $Ctx.SessionId
+        run_id            = $Run.run_id
+        create_run_status = $RunStatus
+        validation_level  = $Ctx.ValidationLevel
+        detection         = 'new or modified top-level files in the working directory during the -cmesh run, excluding outputs, the CityCAT log, the lock file and inputs'
+        mesh_files        = $files
+        fingerprint       = Get-MeshFingerprint $Ctx $Config $now
     }
     Write-JsonFile $Ctx.MeshRecordPath $rec
     Copy-Item -LiteralPath $Ctx.MeshRecordPath -Destination ([System.IO.Path]::Combine($Ctx.MeshDir, ('mesh_record_{0}_{1}.json' -f $Ctx.SessionId, $Run.run_id)))
@@ -1310,6 +1441,16 @@ function Invoke-CityCatRun {
         $row.mesh_bookkeeping_s = $meshSw.Elapsed.TotalSeconds
         $row.mesh_status = 'create_pending'
     }
+    # Recorded mesh files are watched during runs that must not change them
+    # (reuse and no-flag runs): size and last-write time before and after.
+    $watchedMesh = $null
+    if ($Run.mesh_mode -ne 'create') {
+        $active = Get-ActiveMeshRecord $Ctx
+        if ($active -and (Get-Prop $active.record 'status') -eq 'valid') {
+            $wn = @(@(Get-Prop $active.record 'mesh_files' @()) | ForEach-Object { $_.name })
+            $watchedMesh = @{ path = $active.path; names = $wn; before = @(Get-MeshFileState $Ctx $wn -NoHash) }
+        }
+    }
 
     # Quarantine a CityCAT log that predates this run.
     $logPath = [System.IO.Path]::Combine($Ctx.WorkDir, $Ctx.LogFileName)
@@ -1579,26 +1720,6 @@ function Invoke-CityCatRun {
             $meta.validation_notes = $val.notes
             $meta.max_depth_check = $val.max_depth
 
-            # Mesh bookkeeping.
-            $meshSw.Start()
-            if ($Run.mesh_mode -eq 'create') {
-                if ($row.execution_status -eq 'success') {
-                    $rec = Save-MeshRecord $Ctx $Run $Plan.config $changes @([System.IO.Path]::GetFileName($Plan.config_path), [System.IO.Path]::GetFileName($Plan.rainfall_path))
-                    $row.mesh_status = 'created_' + $rec.status
-                    $meta.mesh_record = $rec
-                } else { $row.mesh_status = 'create_failed_no_record' }
-            } elseif ($Run.mesh_mode -eq 'reuse' -and $meshCheck) {
-                $modified = @()
-                foreach ($f in $meshCheck.files) {
-                    $p = [System.IO.Path]::Combine($Ctx.WorkDir, $f.name)
-                    if (-not (Test-Path -LiteralPath $p)) { $modified += "$($f.name) deleted" }
-                    elseif ((Get-Item -LiteralPath $p).LastWriteTimeUtc.Ticks -ne $f.mtime_ticks) { $modified += "$($f.name) rewritten" }
-                }
-                if ($modified.Count -gt 0) { $row.mesh_status = $meshCheck.status + ';mesh_modified_during_run:' + ($modified -join ',') }
-            }
-            $meshSw.Stop()
-            if ($Run.mesh_mode -ne 'none') { $row.mesh_bookkeeping_s = $meshSw.Elapsed.TotalSeconds }
-
             $msgs = @()
             if ($runnerError) { $msgs += "runner error: $runnerError" }
             if ($val.notes.Count -gt 0) { $msgs += $val.notes }
@@ -1612,6 +1733,34 @@ function Invoke-CityCatRun {
             } else {
                 $row.run_status = $row.execution_status
             }
+
+            # Mesh bookkeeping (after the run status is known: only a
+            # completed_validated create run gives a valid mesh record).
+            $meshSw.Start()
+            if ($Run.mesh_mode -eq 'create') {
+                $rec = Save-MeshRecord $Ctx $Run $Plan.config $changes @([System.IO.Path]::GetFileName($Plan.config_path), [System.IO.Path]::GetFileName($Plan.rainfall_path)) $row.run_status
+                if ($rec.status -eq 'create_unvalidated') { $row.mesh_status = 'create_unvalidated' } else { $row.mesh_status = 'created_' + $rec.status }
+                if ($rec.status_reason) { $msgs += "mesh record $($rec.status): $($rec.status_reason)" }
+                $meta.mesh_record = $rec
+            } elseif ($watchedMesh) {
+                $after = @(Get-MeshFileState $Ctx $watchedMesh.names -NoHash)
+                $modified = @()
+                for ($i = 0; $i -lt $watchedMesh.before.Count; $i++) {
+                    $b = $watchedMesh.before[$i]; $a = $after[$i]
+                    if ($b.exists -and -not $a.exists) { $modified += "$($b.name) deleted" }
+                    elseif ($b.exists -and ($a.size_bytes -ne $b.size_bytes -or $a.mtime_ticks -ne $b.mtime_ticks)) { $modified += "$($b.name) rewritten" }
+                }
+                if ($modified.Count -gt 0) {
+                    $why = "mesh file(s) modified during $($Run.mesh_mode) run $($Run.run_id): $($modified -join ', ')"
+                    Set-MeshRecordStatus $Ctx $watchedMesh.path 'invalidated' $why $Run.run_id
+                    $prefix = $(if ($Run.mesh_mode -eq 'reuse' -and $meshCheck) { $meshCheck.status + ';' } else { '' })
+                    $row.mesh_status = $prefix + 'mesh_modified_during_run_record_invalidated'
+                    $msgs += "$why; mesh record invalidated, reuse blocked until a new create run"
+                } elseif ($Run.mesh_mode -eq 'none') { $row.mesh_status = 'recorded_mesh_unchanged' }
+            }
+            $meshSw.Stop()
+            if ($Run.mesh_mode -ne 'none' -or $watchedMesh) { $row.mesh_bookkeeping_s = $meshSw.Elapsed.TotalSeconds }
+
             if ($Plan.warnings.Count -gt 0) { $msgs += $Plan.warnings }
             $row.message = ($msgs -join ' | ')
             $meta.status = $row.run_status
@@ -1700,6 +1849,11 @@ function Invoke-Main {
     $meshCfg = Get-Prop $M 'mesh'
     $meshSource = [string](Get-Prop $meshCfg 'source' 'runner_record')
     if ($meshSource -notin @('runner_record', 'explicit_files')) { $errors += 'mesh.source must be runner_record or explicit_files' }
+    if ($meshSource -eq 'explicit_files' -and -not [bool](Get-Prop $meshCfg 'allow_unvalidated_reuse' $false)) {
+        $errors += 'mesh.source explicit_files is for experimental testing only and requires mesh.allow_unvalidated_reuse = true'
+    }
+    $ignoredCfg = @(@(Get-Prop $meshCfg 'ignore_config_elements' @()) | ForEach-Object { [string]$_ })
+    foreach ($el in $ignoredCfg) { if ($el -notmatch '^[A-Za-z_][A-Za-z0-9_.-]*$') { $errors += "mesh.ignore_config_elements: '$el' is not an XML element name" } }
     if ($errors.Count -gt 0) { throw ("manifest invalid:`n  - " + ($errors -join "`n  - ")) }
 
     $runs = @($spec.specs)
@@ -1747,7 +1901,9 @@ function Invoke-Main {
         ConsoleMode = $consoleMode
         MeshSource = $meshSource
         ExplicitMeshFiles = @(@(Get-Prop $meshCfg 'explicit_mesh_files' @()) | ForEach-Object { [string]$_ })
-        MeshConfigElements = @(@(Get-Prop $meshCfg 'compatibility_config_elements' @('BuildingsAlgorithm')) | ForEach-Object { [string]$_ })
+        MeshIgnoredConfigElements = @(@('SimulationRunTime', 'OutputFrequency', 'RainfallData') + @(@(Get-Prop $meshCfg 'ignore_config_elements' @()) | ForEach-Object { [string]$_ }) | Select-Object -Unique)
+        MeshInputSpecs = @(); MeshInputState = [ordered]@{}
+        ExplicitMeshRecordPath = [System.IO.Path]::Combine($logRoot, 'mesh', 'explicit_mesh_record.json')
         ReuseValidatedHashes = @(@(Get-Prop $meshCfg 'reuse_validated_for_executable_sha256' @()) | ForEach-Object { ([string]$_).ToLowerInvariant() })
         AllowUnvalidatedReuse = [bool](Get-Prop $meshCfg 'allow_unvalidated_reuse' $false)
         InputSetSha = ''; InputSetUnavailable = 'not computed'
@@ -1775,7 +1931,9 @@ function Invoke-Main {
         settings = [ordered]@{ monitor_interval_s = $monitor; output_poll_s = $poll; output_layout = $layout; rsl_validation_level = $level
             negative_depth_tolerance_m = $negTol; cell_centre_tolerance_m = $centreTol
             on_failure = $onFailure; console_mode = $consoleMode; mesh_source = $meshSource
-            mesh_compatibility_config_elements = $ctx.MeshConfigElements; allow_unvalidated_reuse = $ctx.AllowUnvalidatedReuse }
+            mesh_ignored_config_elements = $ctx.MeshIgnoredConfigElements
+            mesh_ignore_config_elements_from_manifest = @(@(Get-Prop $meshCfg 'ignore_config_elements' @()) | ForEach-Object { [string]$_ })
+            allow_unvalidated_reuse = $ctx.AllowUnvalidatedReuse }
         preflight = [ordered]@{ errors = @(); warnings = @(); runs = @() }
     }
     $sessionMetaPath = [System.IO.Path]::Combine($sessionDir, 'session_metadata.json')
@@ -1869,6 +2027,38 @@ function Invoke-Main {
             $pfWarn += "combined input SHA-256 unavailable ($($ctx.InputSetUnavailable)): existing outputs can never be skipped as previously validated"
         }
         $session.inputs_sha256 = $ctx.InputSetSha
+
+        # Mesh-relevant inputs: DEM, buildings, green areas, FrictionCoeffs.txt,
+        # Spatial_GreenAreas.txt (auto-detected by name), spatial rainfall and
+        # spatial initial water-level files, and manifest additions. Presence
+        # and absence are both part of the fingerprint.
+        $specs = @()
+        foreach ($k in $declared.Keys) {
+            if ($null -eq $declared[$k] -or [string]$declared[$k] -eq '') { $specs += @{ key = $k; name = ''; path = ''; declared_null = $true }; continue }
+            $specs += @{ key = $k; name = [string]$declared[$k]; path = (Resolve-FullPath ([string]$declared[$k]) $workDir); declared_null = $false }
+        }
+        foreach ($pair in @(@('friction_coeffs', 'FrictionCoeffs.txt'), @('spatial_green_areas', 'Spatial_GreenAreas.txt'))) {
+            $specs += @{ key = $pair[0]; name = $pair[1]; path = (Resolve-FullPath $pair[1] $workDir); declared_null = $false }
+        }
+        foreach ($o in @(Get-Prop $inputsCfg 'spatial_rainfall_files' @())) { $specs += @{ key = 'spatial_rainfall:' + [string]$o; name = [string]$o; path = (Resolve-FullPath ([string]$o) $workDir); declared_null = $false } }
+        foreach ($o in @(Get-Prop $inputsCfg 'spatial_initial_water_level_files' @())) { $specs += @{ key = 'spatial_initial_water_level:' + [string]$o; name = [string]$o; path = (Resolve-FullPath ([string]$o) $workDir); declared_null = $false } }
+        foreach ($o in (@($meshRelevantOptional) + @(@(Get-Prop $meshCfg 'additional_inputs' @()) | ForEach-Object { [string]$_ }) | Select-Object -Unique)) {
+            $specs += @{ key = 'additional:' + [string]$o; name = [string]$o; path = (Resolve-FullPath ([string]$o) $workDir); declared_null = $false }
+        }
+        $ctx.MeshInputSpecs = $specs
+        foreach ($sp in $specs) {
+            if (-not $sp.declared_null -and [System.IO.Path]::GetDirectoryName($sp.path) -eq $workDir -and (Test-Path -LiteralPath $sp.path -PathType Leaf)) {
+                $nm = [System.IO.Path]::GetFileName($sp.path)
+                if ($ctx.InputNames -notcontains $nm) { $ctx.InputNames += $nm }
+            }
+        }
+        if ($needMeshHashes) {
+            $ctx.MeshInputState = Get-MeshInputState $ctx
+            $session.mesh_inputs = $ctx.MeshInputState
+        }
+        if ($null -ne (Get-Prop $meshCfg 'compatibility_config_elements')) {
+            $pfWarn += 'mesh.compatibility_config_elements is obsolete and ignored: all config elements except SimulationRunTime, OutputFrequency and RainfallData are compared (relax only with mesh.ignore_config_elements)'
+        }
         if ($level -eq 'full') {
             if (-not (Initialize-TableValidator)) { $pfErr += "full validation needs the compiled row validator (CityCatTableValidator.cs next to the runner): $($script:ValidatorLoadError)" }
             elseif ($null -eq (New-GridSpec $ctx.DemHeader $centreTol)) { $pfErr += 'full validation needs the DEM header (inputs.dem) for the extent, cell-centre and duplicate-coordinate checks' }
@@ -1921,8 +2111,9 @@ function Invoke-Main {
                 if ($cfg.rainfall_spatial -eq 'True' -and @(Get-Prop $inputsCfg 'spatial_rainfall_files' @()).Count -eq 0) {
                     $plan.errors += 'config uses spatial rainfall; list the spatial rainfall files under inputs.spatial_rainfall_files'
                 }
-                if ($cfg.init_wl_spatial -eq 'True' -and $optional.Count -eq 0) {
-                    $plan.warnings += 'config uses spatial initial water elevation; no optional input files are declared'
+                if ($cfg.init_wl_spatial -eq 'True' -and @(Get-Prop $inputsCfg 'spatial_initial_water_level_files' @()).Count -eq 0) {
+                    if ($r.mesh_mode -ne 'none') { $plan.errors += 'config uses spatial initial water elevation; list its files under inputs.spatial_initial_water_level_files so they enter the mesh fingerprint' }
+                    else { $plan.warnings += 'config uses spatial initial water elevation; its files are not declared (inputs.spatial_initial_water_level_files)' }
                 }
             }
             if (-not (Test-Path -LiteralPath $rainPath -PathType Leaf)) { $plan.errors += "rainfall not found: $rainPath" }
