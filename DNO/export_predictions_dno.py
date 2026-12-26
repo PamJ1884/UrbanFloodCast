@@ -124,6 +124,17 @@ def evaluator_metrics(pred_depth: np.ndarray, target_depth: np.ndarray, valid: n
     return out
 
 
+def training_final_summary(checkpoint_path):
+    """Key fields of final.json next to the checkpoint (DNO_main.py --run_dir), or None."""
+    f = Path(checkpoint_path).parent / "final.json"
+    if not f.is_file():
+        return None
+    d = json.loads(f.read_text())
+    keys = ("best_epoch", "best_epoch_index0", "best_valid_rmse_a", "stop_reason", "epochs_run", "gpu_hours",
+            "lr_schedule_epochs", "lr_schedule_end", "git_commit", "git_commits", "select_metric")
+    return {"path": str(f), "sha256": sha256_file(f), **{k: d.get(k) for k in keys}}
+
+
 def rel(a, b):
     return abs(a - b) / max(abs(b), 1e-12)
 
@@ -287,6 +298,12 @@ def main(argv=None):
             "exporter": "inactive cells set to 0 (DNO predicts nonzero values there); no clamp, negatives kept; "
                         "Vx, Vy not exported",
         },
+        # training flags and selection of the checkpoint (robustness study; absent keys = older checkpoints)
+        "checkpoint_args": checkpoint.get("args") if isinstance(checkpoint, dict) else None,
+        "checkpoint_select_metric": checkpoint.get("select_metric", "valid_loss"),
+        "checkpoint_valid_rmse_a_logged": checkpoint.get("valid_rmse_a"),
+        "checkpoint_valid_scores_logged": checkpoint.get("valid_scores"),
+        "training_final_json": training_final_summary(args.checkpoint),
         "pt_manifest": str(manifest_path), "valid_folder": str(valid_dir),
         "device": str(device), "torch": torch.__version__, "host": platform.node(),
         "checks_ok": ok, "seconds": time.perf_counter() - t0,
