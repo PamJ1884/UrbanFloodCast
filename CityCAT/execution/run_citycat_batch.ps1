@@ -1399,13 +1399,16 @@ function Invoke-CityCatRun {
 
             # CityCAT log: move into the run folder, then check it belongs to this run.
             if (Test-Path -LiteralPath $logPath) {
-                $li = Get-Item -LiteralPath $logPath
+                # Read the timestamp BEFORE the move: FileInfo properties load
+                # lazily, and under Windows PowerShell 5.1 a FileInfo first read
+                # after Move-Item returns 1601-01-01 (file no longer at the path).
+                $logMtimeUtc = [System.IO.File]::GetLastWriteTimeUtc($logPath)
                 $dest = [System.IO.Path]::Combine($runDir, $Ctx.LogFileName)
                 Move-Item -LiteralPath $logPath -Destination $dest
                 $meta.citycat_log = $dest
-                $meta.citycat_log_last_write_utc = $li.LastWriteTimeUtc.ToString('o')
+                $meta.citycat_log_last_write_utc = $logMtimeUtc.ToString('o')
                 $logStatus = 'captured'
-                if ($null -ne $launchUtc -and $li.LastWriteTimeUtc -lt $launchUtc.AddSeconds(-2)) { $logStatus = 'stale_suspected_mtime_before_launch' }
+                if ($null -ne $launchUtc -and $logMtimeUtc -lt $launchUtc.AddSeconds(-2)) { $logStatus = 'stale_suspected_mtime_before_launch' }
                 else {
                     $txt = [System.IO.File]::ReadAllText($dest)
                     $names = [regex]::Matches($txt, 'Started writing file (R(\d+)_C(\d+)_T\d+_[^ ]+\.rsl)')

@@ -474,7 +474,7 @@ legacy batch files kept only the last run's log, because CityCAT overwrites
 
 ## Testing
 
-Executed on 2026-12-19 (Round 1 corrections re-run on 2026-12-22, Round 1.1 on 2026-12-26), Ubuntu, conda `catchgeo` (Python 3.12.16), pwsh 7.7.1 (snap):
+Executed on 2026-12-19 (Round 1 corrections re-run on 2026-12-22, Round 1.1 and 1.2 on 2026-12-26), Ubuntu, conda `catchgeo` (Python 3.12.16), pwsh 7.7.1 (snap):
 
 | Test | Where | Result |
 |---|---|---|
@@ -485,11 +485,26 @@ Executed on 2026-12-19 (Round 1 corrections re-run on 2026-12-22, Round 1.1 on 2
 | `-ValidateOnly` with the example manifest on a copy of `EXP_RAIN_QC_01_NewBuild` (real new-build exe, SHA-256 matched) | Linux | pre-flight passed, 3 × 4 expected outputs |
 | `-ValidateOnly` on `BLD_SMK01_GlobalFriction` (1.1 GB DEM hashed; SHA-256 matches `SHA256SUMS.txt`) | Linux | pre-flight passed, 2 expected outputs, folder unchanged |
 
-**Not tested:** Windows PowerShell 5.1 at runtime. Windows-only paths:
-CIM queries, `GetProcessMemoryInfo`, CPU times after exit, Ctrl+C in a
-Windows console. Also untested: real CityCAT with redirected output, real
-`-cmesh`/`-rmesh` behaviour of the new build, network backup destinations,
-and any run on BLADES. The snap build of pwsh used here aborts when its
+**BLADES, Windows PowerShell 5.1 (2026-12-26, Round 1.1 code `59103bb`, mock
+CityCAT, run by the reviewer):** 102 tests, 2 failures, 1 error, 2 skipped.
+* The 2 failures (`test_create_then_reuse_records_everything`,
+  `test_overhead_columns_and_passthrough`) were a false
+  `stale_suspected_mtime_before_launch`: the CityCAT log's last-write time
+  was read from a `FileInfo` only after the log had been moved, and under 5.1
+  that returns 1601-01-01. Fixed in Round 1.2 (timestamp read before the
+  move); `test_create_then_reuse_records_everything` now also asserts
+  `citycat_log_last_write_utc` ≥ `launch_utc` − 2 s.
+* The error was `test_r11_same_directory_rejected`: creating a symlink needs
+  a privilege on Windows (WinError 1314). Round 1.2 leaves out only the
+  symlink case when it cannot be created.
+* **A re-run on BLADES after the Round 1.2 fix is pending.**
+
+**Not tested:** real CityCAT on Windows. Windows-only paths (CIM queries,
+`GetProcessMemoryInfo`, CPU times after exit) have only been exercised with
+the mock executable in the BLADES run above; Ctrl+C in a Windows console is
+untested. Also untested: real CityCAT with redirected output, real
+`-cmesh`/`-rmesh` behaviour of the new build and network backup
+destinations. The snap build of pwsh used here aborts when its
 output is not piped, so the tests pipe it; this does not affect Windows.
 
 Run all tests:

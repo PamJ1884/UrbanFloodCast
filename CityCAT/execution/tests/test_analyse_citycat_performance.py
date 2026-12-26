@@ -560,10 +560,15 @@ class TestCompareOutputs(unittest.TestCase):
     def test_r11_same_directory_rejected(self):
         self.pair(n=2)
         base = ["--runtime", "300", "--frequency", "300", "--no-max-depth"]
+        cases = [(self.a, []), (self.root / "a" / ".." / "a", []),
+                 (self.a, ["--prefix-a", "R1_C1", "--prefix-b", "R1_C1"])]
         alias = self.root / "a_alias"
-        alias.symlink_to(self.a, target_is_directory=True)
-        for dir_b, extra in ((self.a, []), (self.root / "a" / ".." / "a", []), (alias, []),
-                             (self.a, ["--prefix-a", "R1_C1", "--prefix-b", "R1_C1"])):
+        try:
+            alias.symlink_to(self.a, target_is_directory=True)
+            cases.append((alias, []))
+        except OSError:  # Windows without the symlink privilege (WinError 1314): skip only this case
+            pass
+        for dir_b, extra in cases:
             with self.subTest(dir_b=str(dir_b), extra=extra), contextlib.redirect_stderr(io.StringIO()) as err, \
                     self.assertRaises(SystemExit) as cm:
                 acp.main(["compare-outputs", "--dir-a", str(self.a), "--dir-b", str(dir_b)] + base + extra)

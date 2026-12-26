@@ -19,6 +19,7 @@ from __future__ import annotations
 import csv
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -26,6 +27,7 @@ import sys
 import tempfile
 import time
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -211,6 +213,12 @@ class TestSuccessfulRuns(RunnerTestCase):
         meta = json.loads((sd / "runs" / "R1C1" / "run_metadata.json").read_text())
         self.assertEqual(meta["status"], "completed_validated")
         self.assertIn("child_pid", meta)
+        # Round 1.2: the log timestamp is read before the log is moved. Read after
+        # the move, Windows PowerShell 5.1 returned 1601-01-01 (false stale log).
+        for rid in s:
+            rm = json.loads((sd / "runs" / rid / "run_metadata.json").read_text())
+            self.assertGreaterEqual(parse_dotnet_utc(rm["citycat_log_last_write_utc"]),
+                                    parse_dotnet_utc(rm["launch_utc"]) - timedelta(seconds=2), rid)
         smeta = json.loads((sd / "session_metadata.json").read_text())
         self.assertEqual(smeta["status"], "completed")
         self.assertEqual(len(smeta["executable"]["sha256"]), 64)
@@ -635,6 +643,16 @@ class TestSafeguards(RunnerTestCase):
         self.assertRun(run_runner(m2), 0)
         smeta = json.loads((sessions(wd)[-1] / "session_metadata.json").read_text())
         self.assertTrue(any("stale lock" in w for w in smeta["preflight"]["warnings"]))
+
+
+def parse_dotnet_utc(text: str) -> datetime:
+    """.NET round-trip ('o') time -> aware UTC datetime (7 fraction digits and
+    'Z' are not accepted by datetime.fromisoformat before Python 3.11)."""
+    m = re.match(r"^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d+))?(Z|[+-]\d\d:\d\d)?$", text)
+    assert m, f"not a .NET round-trip time: {text!r}"
+    dt = datetime.fromisoformat(m.group(1) + "." + (m.group(2) or "0")[:6].ljust(6, "0") + (
+        "+00:00" if m.group(3) in (None, "Z") else m.group(3)))
+    return dt.astimezone(timezone.utc)
 
 
 def tree_state(d: Path) -> dict:
