@@ -79,6 +79,12 @@ $script:ExecPlanPath = $null
 #   exception_after_launch          throw inside the monitoring loop
 #   exception_after_launch_no_kill  same, and do not kill the child
 $script:TestFault = [string][System.Environment]::GetEnvironmentVariable('CITYCAT_RUNNER_TEST_FAULT')
+#   CITYCAT_RUNNER_TEST_HOST_SAMPLES=<json file>: synthetic host-load samples
+#   (system_cpu_pct, pages_input_per_s, other_citycat_processes,
+#   system_free_ram_bytes), used in turn instead of the real readings.
+$script:TestHostSamples = $null
+$thsPath = [string][System.Environment]::GetEnvironmentVariable('CITYCAT_RUNNER_TEST_HOST_SAMPLES')
+if ($thsPath -and (Test-Path -LiteralPath $thsPath -PathType Leaf)) { $script:TestHostSamples = @([System.IO.File]::ReadAllText($thsPath) | ConvertFrom-Json) }
 
 # ---------------------------------------------------------------------------
 # CSV schemas (fixed column order; every row has every column)
@@ -96,6 +102,10 @@ $script:SummaryColumns = @(
     'peak_private_bytes', 'peak_private_source',
     'max_sampled_working_set_bytes', 'max_sampled_private_bytes',
     'min_system_free_ram_bytes', 'n_resource_samples', 'n_failed_samples', 'monitor_interval_s',
+    'mean_system_cpu_pct_excl_citycat', 'system_cpu_source', 'max_other_citycat_processes', 'other_citycat_processes_at_launch',
+    'max_pages_input_per_s', 'paging_source', 'page_fault_count', 'page_fault_source',
+    'io_read_bytes', 'io_write_bytes', 'io_counters_source', 'priority_class', 'processor_affinity',
+    'mean_sample_cost_ms', 'contention_flag', 'contention_reasons',
     'simulation_runtime_s', 'output_frequency_s', 'expected_outputs', 'found_outputs', 'valid_outputs',
     'missing_output_indices', 'invalid_output_indices', 'nonfinite_output_indices',
     'negative_depth_output_indices', 'max_depth_status',
@@ -106,7 +116,9 @@ $script:ResourceColumns = @(
     'session_id', 'run_id', 'sample_index', 'sample_utc', 'elapsed_s', 'sample_status',
     'cpu_total_s', 'cpu_user_s', 'cpu_kernel_s',
     'working_set_bytes', 'peak_working_set_bytes', 'private_bytes',
-    'thread_count', 'handle_count', 'system_free_ram_bytes', 'free_ram_source', 'note'
+    'thread_count', 'handle_count', 'system_free_ram_bytes', 'free_ram_source',
+    'system_cpu_pct', 'system_cpu_source', 'system_cpu_pct_excl_citycat', 'pages_input_per_s', 'paging_source',
+    'other_citycat_processes', 'top_other_processes', 'sample_cost_ms', 'note'
 )
 $script:InventoryColumns = @(
     'session_id', 'run_id', 'file_name', 'relative_path', 'kind', 'output_index', 'sim_time_s',
@@ -396,6 +408,13 @@ public struct PROCESS_MEMORY_COUNTERS {
 }
 [DllImport("psapi.dll", SetLastError = true)]
 public static extern bool GetProcessMemoryInfo(IntPtr hProcess, out PROCESS_MEMORY_COUNTERS counters, uint size);
+[StructLayout(LayoutKind.Sequential)]
+public struct IO_COUNTERS {
+    public ulong ReadOperationCount; public ulong WriteOperationCount; public ulong OtherOperationCount;
+    public ulong ReadTransferCount; public ulong WriteTransferCount; public ulong OtherTransferCount;
+}
+[DllImport("kernel32.dll", SetLastError = true)]
+public static extern bool GetProcessIoCounters(IntPtr hProcess, out IO_COUNTERS counters);
 '@
             Add-Type -Namespace CityCatRunner -Name Psapi -MemberDefinition $sig -ErrorAction Stop
             $script:PsapiLoaded = $true
@@ -407,8 +426,139 @@ public static extern bool GetProcessMemoryInfo(IntPtr hProcess, out PROCESS_MEMO
         $pmc.cb = [uint32][System.Runtime.InteropServices.Marshal]::SizeOf($pmc)
         $ok = [CityCatRunner.Psapi]::GetProcessMemoryInfo($Process.Handle, [ref]$pmc, $pmc.cb)
         if (-not $ok) { return $null }
-        return @{ peak_ws = [int64]$pmc.PeakWorkingSetSize.ToUInt64(); peak_private = [int64]$pmc.PeakPagefileUsage.ToUInt64() }
+        $res = @{ peak_ws = [int64]$pmc.PeakWorkingSetSize.ToUInt64(); peak_private = [int64]$pmc.PeakPagefileUsage.ToUInt64()
+            page_faults = [int64]$pmc.PageFaultCount; io_read = $null; io_write = $null; io_error = '' }
+        try {
+            $io = New-Object CityCatRunner.Psapi+IO_COUNTERS
+            if ([CityCatRunner.Psapi]::GetProcessIoCounters($Process.Handle, [ref]$io)) {
+                $res.io_read = [int64]$io.ReadTransferCount; $res.io_write = [int64]$io.WriteTransferCount
+            } else { $res.io_error = 'GetProcessIoCounters returned false' }
+        } catch { $res.io_error = $_.Exception.Message }
+        return $res
     } catch { return $null }
+}
+
+$script:CimPerfState = @{ cpu = $null; paging = $null }
+function Get-HostLoadSample {
+    <# System-wide load around the launched process: system CPU %, hard-paging
+       rate (pages input/s), other CityCAT processes (same executable name,
+       any path) and the top 3 other processes by CPU seconds since the
+       previous sample (name and PID only: no command lines, no user names).
+       $State keeps the previous CPU times between calls. #>
+    param($Ctx, $Child, $State)
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $h = [ordered]@{ system_cpu_pct = $null; system_cpu_source = ''; pages_input_per_s = $null; paging_source = ''
+        other_citycat_processes = $null; top_other_processes = ''; system_cpu_pct_excl_citycat = $null; sample_cost_ms = $null; synthetic_free_ram = $null }
+    if ($script:IsWin) {
+        if ($script:CimPerfState.cpu -ne 'failed') {
+            try {
+                $c = Get-CimInstance -ClassName Win32_PerfFormattedData_PerfOS_Processor -Filter "Name='_Total'" -Property PercentProcessorTime -ErrorAction Stop
+                $h.system_cpu_pct = [double]$c.PercentProcessorTime; $h.system_cpu_source = 'Win32_PerfFormattedData_PerfOS_Processor(_Total).PercentProcessorTime'
+            } catch { $script:CimPerfState.cpu = 'failed'; $h.system_cpu_source = "unavailable: $($_.Exception.Message)" }
+        } else { $h.system_cpu_source = 'unavailable (first query failed)' }
+        if ($script:CimPerfState.paging -ne 'failed') {
+            try {
+                $mm = Get-CimInstance -ClassName Win32_PerfFormattedData_PerfOS_Memory -Property PagesInputPersec -ErrorAction Stop
+                $h.pages_input_per_s = [double]$mm.PagesInputPersec; $h.paging_source = 'Win32_PerfFormattedData_PerfOS_Memory.PagesInputPersec'
+            } catch { $script:CimPerfState.paging = 'failed'; $h.paging_source = "unavailable: $($_.Exception.Message)" }
+        } else { $h.paging_source = 'unavailable (first query failed)' }
+    } else {
+        $h.system_cpu_source = 'unavailable: non-Windows host (Windows performance counters)'
+        $h.paging_source = 'unavailable: non-Windows host (Windows performance counters)'
+    }
+    $childId = -1
+    if ($Child) { try { $childId = $Child.Id } catch { } }
+    $names = @(@([System.IO.Path]::GetFileNameWithoutExtension($Ctx.ExePath), 'CityCat') | Select-Object -Unique)
+    $others = 0
+    $now = @{}
+    $deltas = @()
+    $elapsedS = $null
+    $t = [System.Diagnostics.Stopwatch]::GetTimestamp()
+    if ($null -ne $State.prev_ts) { $elapsedS = ($t - $State.prev_ts) / [double][System.Diagnostics.Stopwatch]::Frequency }
+    foreach ($p in [System.Diagnostics.Process]::GetProcesses()) {
+        try {
+            if ($p.Id -eq $PID -or $p.Id -eq $childId -or $p.Id -eq 0) { continue }
+            # Executable name only: on Linux .NET may report the command line
+            # as ProcessName, and command lines must never be recorded.
+            $pn = [System.IO.Path]::GetFileName(([string]$p.ProcessName).Split([char[]]@(' ', "`t"))[0])
+            if ($pn.Length -gt 40) { $pn = $pn.Substring(0, 40) }
+            $pn = $pn -replace '[;=()|]', '_'
+            if ($names -contains $pn) { $others++ }
+            $cpu = $null
+            try { $cpu = $p.TotalProcessorTime.TotalSeconds } catch { }
+            if ($null -eq $cpu) { continue }
+            $key = '{0}|{1}' -f $p.Id, $pn
+            $now[$key] = $cpu
+            if ($State.prev_cpu.ContainsKey($key)) {
+                $d = $cpu - [double]$State.prev_cpu[$key]
+                if ($d -gt 0) { $deltas += [pscustomobject]@{ name = $pn; id = $p.Id; d = $d } }
+            }
+        } catch { } finally { $p.Dispose() }
+    }
+    $first = ($null -eq $State.prev_ts)
+    $State.prev_cpu = $now; $State.prev_ts = $t
+    $h.other_citycat_processes = $others
+    if ($first) {
+        # No previous sample (at launch): cumulative CPU seconds instead of a delta.
+        $cum = @($now.Keys | ForEach-Object { $kp = $_.Split('|', 2); [pscustomobject]@{ name = $kp[1]; id = $kp[0]; d = [double]$now[$_] } })
+        $h.top_other_processes = 'cumulative:' + ((@($cum | Sort-Object -Property d -Descending | Select-Object -First 3) | ForEach-Object { '{0}({1})={2}s' -f $_.name, $_.id, $_.d.ToString('0.###', $script:Inv) }) -join ';')
+    } else {
+        $h.top_other_processes = ((@($deltas | Sort-Object -Property d -Descending | Select-Object -First 3) | ForEach-Object { '{0}({1})={2}s' -f $_.name, $_.id, $_.d.ToString('0.###', $script:Inv) }) -join ';')
+    }
+    # Synthetic host samples (test hook) replace the system readings.
+    if ($script:TestHostSamples) {
+        $ix = [int]$State.n % $script:TestHostSamples.Count
+        $ts = $script:TestHostSamples[$ix]
+        $h.system_cpu_pct = Get-Prop $ts 'system_cpu_pct'; $h.system_cpu_source = 'test_hook_synthetic'
+        $h.pages_input_per_s = Get-Prop $ts 'pages_input_per_s'; $h.paging_source = 'test_hook_synthetic'
+        if ($null -ne (Get-Prop $ts 'other_citycat_processes')) { $h.other_citycat_processes = [int](Get-Prop $ts 'other_citycat_processes') }
+        $h.synthetic_free_ram = Get-Prop $ts 'system_free_ram_bytes'
+    }
+    $State.n = [int]$State.n + 1
+    # This process's share of the whole machine, to estimate the load of everything else.
+    if ($null -ne $h.system_cpu_pct -and $null -ne $elapsedS -and $elapsedS -gt 0 -and $Child) {
+        $cc = $null
+        try { $Child.Refresh(); $cc = $Child.TotalProcessorTime.TotalSeconds } catch { }
+        if ($null -ne $cc -and $null -ne $State.prev_child_cpu) {
+            $own = 100.0 * ($cc - [double]$State.prev_child_cpu) / ($elapsedS * [System.Environment]::ProcessorCount)
+            $h.system_cpu_pct_excl_citycat = [math]::Max(0.0, [double]$h.system_cpu_pct - $own)
+        }
+        $State.prev_child_cpu = $cc
+    } elseif ($Child) {
+        try { $State.prev_child_cpu = $Child.TotalProcessorTime.TotalSeconds } catch { }
+    }
+    $sw.Stop()
+    $h.sample_cost_ms = $sw.Elapsed.TotalMilliseconds
+    return $h
+}
+
+function Get-ContentionFlag {
+    <# contended | not_detected | not_detected_partial (some indicators
+       unavailable) | unavailable, with the reasons. Thresholds from the
+       manifest 'contention' block. #>
+    param($Ctx, $Agg, $MinFreeRam)
+    $c = $Ctx.Contention
+    $reasons = @(); $missing = @()
+    if ($null -ne $Agg.max_other -and $Agg.max_other -gt $c.max_other_citycat_processes) { $reasons += "other CityCAT process(es) running: up to $($Agg.max_other)" }
+    if ($null -eq $Agg.max_other) { $missing += 'other_citycat_processes' }
+    if ($Agg.n_excl -gt 0) {
+        $mean = $Agg.sum_excl / $Agg.n_excl
+        if ($mean -gt $c.max_system_cpu_pct_excl_citycat) { $reasons += ('system CPU excluding CityCAT {0:0.#}% > {1}%' -f $mean, $c.max_system_cpu_pct_excl_citycat) }
+    } else { $missing += 'system_cpu' }
+    if ($null -ne $MinFreeRam -and $null -ne $Ctx.TotalMemoryBytes -and $Ctx.TotalMemoryBytes -gt 0) {
+        $frac = [double]$MinFreeRam / [double]$Ctx.TotalMemoryBytes
+        if ($frac -lt $c.min_free_ram_fraction) { $reasons += ('minimum free RAM {0:0.###}% of physical memory < {1}%' -f (100 * $frac), (100 * $c.min_free_ram_fraction)) }
+    } else { $missing += 'free_ram' }
+    if ($Agg.paging_available) {
+        if ($Agg.max_consecutive_paging -ge $c.hard_paging_min_consecutive_samples) {
+            $reasons += "sustained hard paging: $($Agg.max_consecutive_paging) consecutive samples >= $($c.hard_paging_pages_per_s) pages input/s"
+        }
+    } else { $missing += 'paging' }
+    if ($reasons.Count -gt 0) { return @('contended', ($reasons -join '; ')) }
+    $avail = 4 - $missing.Count
+    if ($avail -le 0) { return @('unavailable', 'no contention indicator available') }
+    if ($missing.Count -gt 0) { return @('not_detected_partial', ('not available: ' + ($missing -join ', '))) }
+    return @('not_detected', '')
 }
 
 function Get-ProcessSample {
@@ -1633,6 +1783,9 @@ function Invoke-CityCatRun {
     $sampleIdx = 0
     $maxWs = $null; $maxPriv = $null; $minFree = $null; $nFailed = 0
     $lastCpu = $null
+    $hostState = @{ prev_cpu = @{}; prev_ts = $null; prev_child_cpu = $null; n = 0 }
+    $agg = @{ sum_excl = 0.0; n_excl = 0; max_other = $null; max_pages = $null; paging_available = $false; consecutive = 0
+        max_consecutive_paging = 0; sum_cost = 0.0; n_cost = 0; sys_source = ''; paging_source = '' }
     $normalEnd = $false; $timedOut = $false; $launchFailed = $false; $launchError = ''; $runnerError = ''
     $launchUtc = $null; $launchLocal = $null; $endUtc = $null; $endLocal = $null
 
@@ -1640,16 +1793,22 @@ function Invoke-CityCatRun {
         param([string]$Note)
         $s = Get-ProcessSample $proc
         $fr = Get-SystemFreeRam
+        $hl = Get-HostLoadSample $Ctx $proc $hostState
+        if ($null -ne $hl.synthetic_free_ram) { $fr = @([int64]$hl.synthetic_free_ram, 'test_hook_synthetic') }
         $script:sampleRow = [ordered]@{
             session_id = $Ctx.SessionId; run_id = $Run.run_id; sample_index = $sampleIdx
             sample_utc = (Get-Date).ToUniversalTime().ToString('o'); elapsed_s = $sw.Elapsed.TotalSeconds
             sample_status = $s.sample_status; cpu_total_s = $s.cpu_total_s; cpu_user_s = $s.cpu_user_s; cpu_kernel_s = $s.cpu_kernel_s
             working_set_bytes = $s.working_set_bytes; peak_working_set_bytes = $s.peak_working_set_bytes; private_bytes = $s.private_bytes
             thread_count = $s.thread_count; handle_count = $s.handle_count
-            system_free_ram_bytes = $fr[0]; free_ram_source = $fr[1]; note = (@($Note, $s.note) | Where-Object { $_ }) -join '; '
+            system_free_ram_bytes = $fr[0]; free_ram_source = $fr[1]
+            system_cpu_pct = $hl.system_cpu_pct; system_cpu_source = $hl.system_cpu_source; system_cpu_pct_excl_citycat = $hl.system_cpu_pct_excl_citycat
+            pages_input_per_s = $hl.pages_input_per_s; paging_source = $hl.paging_source
+            other_citycat_processes = $hl.other_citycat_processes; top_other_processes = $hl.top_other_processes; sample_cost_ms = $hl.sample_cost_ms
+            note = (@($Note, $s.note) | Where-Object { $_ }) -join '; '
         }
         Add-CsvRow $Ctx.ResourceCsv $script:ResourceColumns $script:sampleRow
-        return $s, $fr
+        return $s, $fr, $hl
     }
 
     try {
@@ -1657,6 +1816,10 @@ function Invoke-CityCatRun {
         Write-JsonFile $meta.metadata_path $meta
         Set-PlanRunStatus $Run.run_id 'launching'
         Write-RunnerEvent "$($Run.run_id): launching $($row.command_line)"
+        # Host load at launch (other CityCAT processes, top CPU consumers).
+        $launchHost = Get-HostLoadSample $Ctx $null $hostState
+        $row.other_citycat_processes_at_launch = $launchHost.other_citycat_processes
+        $meta.host_load_at_launch = $launchHost
         $launchLocal = Get-Date
         $launchUtc = $launchLocal.ToUniversalTime()
         $sw.Start()
@@ -1683,6 +1846,8 @@ function Invoke-CityCatRun {
             try { $meta.process_start_time_local = $proc.StartTime.ToString('o') } catch { $meta.process_start_time_local = $null }
             Write-JsonFile $meta.metadata_path $meta
             Set-PlanRunStatus $Run.run_id 'running' '' @{ child_pid = $proc.Id }
+            try { $row.priority_class = $proc.PriorityClass.ToString() } catch { $row.priority_class = "unavailable: $($_.Exception.Message)" }
+            try { $row.processor_affinity = '0x{0:X}' -f [int64]$proc.ProcessorAffinity } catch { $row.processor_affinity = "unavailable: $($_.Exception.Message)" }
             Update-LockChild $Ctx $proc $Run.run_id
 
             $nextSample = 0.0; $nextPoll = 0.0
@@ -1693,7 +1858,17 @@ function Invoke-CityCatRun {
                 if ($el -ge $nextPoll) { Update-OutputObservations $obs $obsDirs $Run.rainfall_id $Run.config_id $el $Ctx $Run.run_id; $nextPoll += $Ctx.PollInterval }
                 if ($el -ge $nextSample -and -not $proc.HasExited) {
                     $res = & $recordSample ''
-                    $s = $res[0]; $fr = $res[1]
+                    $s = $res[0]; $fr = $res[1]; $hl = $res[2]
+                    if ($null -ne $hl.system_cpu_pct_excl_citycat) { $agg.sum_excl += [double]$hl.system_cpu_pct_excl_citycat; $agg.n_excl++ }
+                    if ($null -ne $hl.other_citycat_processes -and ($null -eq $agg.max_other -or $hl.other_citycat_processes -gt $agg.max_other)) { $agg.max_other = [int]$hl.other_citycat_processes }
+                    if ($null -ne $hl.pages_input_per_s) {
+                        $agg.paging_available = $true
+                        if ($null -eq $agg.max_pages -or $hl.pages_input_per_s -gt $agg.max_pages) { $agg.max_pages = [double]$hl.pages_input_per_s }
+                        if ([double]$hl.pages_input_per_s -ge $Ctx.Contention.hard_paging_pages_per_s) { $agg.consecutive++ } else { $agg.consecutive = 0 }
+                        if ($agg.consecutive -gt $agg.max_consecutive_paging) { $agg.max_consecutive_paging = $agg.consecutive }
+                    }
+                    $agg.sum_cost += [double]$hl.sample_cost_ms; $agg.n_cost++
+                    $agg.sys_source = $hl.system_cpu_source; $agg.paging_source = $hl.paging_source
                     $sampleIdx++
                     if ($s.sample_status -eq 'failed') { $nFailed++ }
                     if ($null -ne $s.working_set_bytes -and ($null -eq $maxWs -or $s.working_set_bytes -gt $maxWs)) { $maxWs = $s.working_set_bytes }
@@ -1785,6 +1960,24 @@ function Invoke-CityCatRun {
                 if ($null -ne $maxPriv) { $row.peak_private_bytes = $maxPriv; $row.peak_private_source = 'max sampled Process.PrivateMemorySize64 (sampled, lower bound)' }
                 else { $row.peak_private_source = 'unavailable' }
             }
+            if ($pm) {
+                $row.page_fault_count = $pm.page_faults; $row.page_fault_source = 'GetProcessMemoryInfo.PageFaultCount after exit (soft and hard faults)'
+                if ($null -ne $pm.io_read) { $row.io_read_bytes = $pm.io_read; $row.io_write_bytes = $pm.io_write; $row.io_counters_source = 'GetProcessIoCounters ReadTransferCount/WriteTransferCount after exit' }
+                else { $row.io_counters_source = "unavailable: $($pm.io_error)" }
+            } elseif (-not $script:IsWin) {
+                $row.page_fault_source = 'unavailable: non-Windows host (GetProcessMemoryInfo is a Windows API)'
+                $row.io_counters_source = 'unavailable: non-Windows host (GetProcessIoCounters is a Windows API)'
+            } else {
+                $row.page_fault_source = 'unavailable: GetProcessMemoryInfo failed'; $row.io_counters_source = 'unavailable: GetProcessMemoryInfo failed'
+            }
+            if ($agg.n_excl -gt 0) { $row.mean_system_cpu_pct_excl_citycat = $agg.sum_excl / $agg.n_excl }
+            $row.system_cpu_source = $(if ($agg.n_excl -gt 0) { $agg.sys_source + ' minus CityCAT CPU share (estimate)' } elseif ($agg.sys_source) { $agg.sys_source } else { 'no sample' })
+            $row.max_other_citycat_processes = $agg.max_other
+            $row.max_pages_input_per_s = $agg.max_pages
+            $row.paging_source = $(if ($agg.paging_source) { $agg.paging_source } else { 'no sample' })
+            if ($agg.n_cost -gt 0) { $row.mean_sample_cost_ms = $agg.sum_cost / $agg.n_cost }
+            $cf = Get-ContentionFlag $Ctx $agg $minFree
+            $row.contention_flag = $cf[0]; $row.contention_reasons = $cf[1]
             $row.max_sampled_working_set_bytes = $maxWs; $row.max_sampled_private_bytes = $maxPriv
             $row.min_system_free_ram_bytes = $minFree
             $row.n_resource_samples = $sampleIdx; $row.n_failed_samples = $nFailed
@@ -1979,6 +2172,15 @@ function Invoke-Main {
     if ($null -eq $negTol -or [double]::IsInfinity($negTol) -or $negTol -lt 0) { $errors += 'validation.negative_depth_tolerance_m must be a finite number >= 0' }
     $centreTol = ConvertTo-Double ([string](Get-Prop $valCfg 'cell_centre_tolerance_m' 0.001))
     if ($null -eq $centreTol -or [double]::IsInfinity($centreTol) -or $centreTol -le 0) { $errors += 'validation.cell_centre_tolerance_m must be a finite number > 0' }
+    $ctCfg = Get-Prop $M 'contention'
+    $contention = @{
+        max_other_citycat_processes = [double](Get-Prop $ctCfg 'max_other_citycat_processes' 0)
+        max_system_cpu_pct_excl_citycat = [double](Get-Prop $ctCfg 'max_system_cpu_pct_excl_citycat' 25)
+        min_free_ram_fraction = [double](Get-Prop $ctCfg 'min_free_ram_fraction' 0.05)
+        hard_paging_pages_per_s = [double](Get-Prop $ctCfg 'hard_paging_pages_per_s' 100)
+        hard_paging_min_consecutive_samples = [double](Get-Prop $ctCfg 'hard_paging_min_consecutive_samples' 3)
+    }
+    foreach ($ck in @($contention.Keys)) { if ([double]::IsNaN($contention[$ck]) -or $contention[$ck] -lt 0) { $errors += "contention.$ck must be >= 0" } }
     $onFailure = [string](Get-Prop $M 'on_failure' 'stop')
     if ($onFailure -notin @('stop', 'continue')) { $errors += 'on_failure must be stop or continue' }
     $consoleMode = [string](Get-Prop $M 'console_mode' 'redirect')
@@ -2034,6 +2236,7 @@ function Invoke-Main {
         ObservationEventCsv = [System.IO.Path]::Combine($sessionDir, 'output_observation_events.csv')
         ExecutionPlanPath = [System.IO.Path]::Combine($sessionDir, 'execution_plan.json')
         ChildExitWaitSeconds = [double](Get-Prop $M 'child_exit_wait_seconds' 30)
+        Contention = $contention; TotalMemoryBytes = $null
         RegistryCsv = [System.IO.Path]::Combine($logRoot, 'run_registry.csv')
         ExePath = Resolve-FullPath $exeRaw $workDir; ExeSha = $null
         Launcher = $null; LauncherArgs = @(@(Get-Prop $M 'launcher_args' @()) | ForEach-Object { [string]$_ })
@@ -2079,6 +2282,8 @@ function Invoke-Main {
             allow_unvalidated_reuse = $ctx.AllowUnvalidatedReuse }
         preflight = [ordered]@{ errors = @(); warnings = @(); runs = @() }
     }
+    $ctx.TotalMemoryBytes = $session.host.total_physical_memory_bytes
+    $session.settings.contention_thresholds = $contention
     $sessionMetaPath = [System.IO.Path]::Combine($sessionDir, 'session_metadata.json')
     Copy-Item -LiteralPath $manifestPath -Destination ([System.IO.Path]::Combine($sessionDir, 'manifest_used.json'))
     Write-JsonFile $sessionMetaPath $session

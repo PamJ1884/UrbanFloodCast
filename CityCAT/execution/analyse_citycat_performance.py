@@ -95,6 +95,8 @@ PERF_COLUMNS = [
     "cpu_total_s", "cpu_time_source", "mean_cpu_cores_used", "peak_working_set_gib", "peak_working_set_source",
     "peak_private_gib", "min_system_free_ram_gib", "n_resource_samples",
     "qc_duration_s", "mesh_bookkeeping_s", "backup_duration_s",
+    "contention_flag", "contention_reasons", "mean_system_cpu_pct_excl_citycat", "max_other_citycat_processes",
+    "max_pages_input_per_s", "page_fault_count", "io_read_bytes", "io_write_bytes",
     "flags", "timing_provenance",
 ]
 
@@ -379,6 +381,8 @@ PERF_PROVENANCE = {
     "peak_working_set_gib": "exact_os_peak_counter", "peak_private_gib": "exact_os_peak_counter",
     "min_system_free_ram_gib": "sampled_lower_bound",
     "qc_duration_s": "exact_stopwatch", "mesh_bookkeeping_s": "exact_stopwatch", "backup_duration_s": "exact_stopwatch",
+    "mean_system_cpu_pct_excl_citycat": "estimate_sampled_system_counter", "max_pages_input_per_s": "sampled_system_counter",
+    "page_fault_count": "exact_process_counter", "io_read_bytes": "exact_process_counter", "io_write_bytes": "exact_process_counter",
 }
 PERF_LOG_DERIVED = ["log_span_s", "initialization_total_s", "mesh_phase_s", "output_phase_s", "final_phase_s",
                     "decomposition_residual_s", "sum_write_est_s", "sum_solver_and_overhead_est_s"]
@@ -609,6 +613,11 @@ def analyse_run(ctx: RunContext, log_text: str | None) -> tuple[dict, list[dict]
         "n_resource_samples": sm.get("n_resource_samples"),
         "qc_duration_s": ffloat(sm.get("qc_duration_s")), "mesh_bookkeeping_s": ffloat(sm.get("mesh_bookkeeping_s")),
         "backup_duration_s": ffloat(sm.get("backup_duration_s")),
+        "contention_flag": sm.get("contention_flag"), "contention_reasons": sm.get("contention_reasons"),
+        "mean_system_cpu_pct_excl_citycat": ffloat(sm.get("mean_system_cpu_pct_excl_citycat")),
+        "max_other_citycat_processes": sm.get("max_other_citycat_processes"),
+        "max_pages_input_per_s": ffloat(sm.get("max_pages_input_per_s")),
+        "page_fault_count": sm.get("page_fault_count"), "io_read_bytes": sm.get("io_read_bytes"), "io_write_bytes": sm.get("io_write_bytes"),
     }
 
     # ---------------- timing QC ----------------
@@ -795,6 +804,12 @@ DEFINITIONS = {
     "solver_and_overhead_est_s": "estimate: output interval minus the estimated write time of the previous file",
     "final_phase_s": "last 'Started writing' to process exit (last RSL, max-depth file, teardown); mixed clocks, runner time floored to 1 s",
     "decomposition_residual_s": "end_to_end_s minus (initialization + output phase + final phase); non-zero by clock resolution and launch overhead",
+    "contention_flag": {
+        "contended": "another CityCAT process ran, or system CPU excluding CityCAT exceeded the threshold (mean), or minimum free RAM fell below the fraction of physical memory, or hard paging was sustained (thresholds in session_metadata.json settings.contention_thresholds)",
+        "not_detected": "all four indicators available, none exceeded",
+        "not_detected_partial": "no indicator exceeded, but some were unavailable (listed in contention_reasons)",
+        "unavailable": "no indicator available",
+    },
     "timing_qc_status": {
         "ok": "CityCAT log present, belongs to this run, monotonic, no warnings",
         "ok_with_warnings": "usable; see flags (e.g. missing events, inferred midnight rollover, estimates within clock resolution, rows marked unreliable)",
@@ -828,6 +843,8 @@ DEFINITIONS = {
         "exact_os_peak_counter": "OS peak counter (GetProcessMemoryInfo after exit)",
         "lower_bound_sampled": "maximum of periodic samples: a lower bound",
         "sampled_lower_bound": "minimum of periodic samples (true minimum may be lower)",
+        "sampled_system_counter": "system-wide performance counter, sampled every monitor interval",
+        "estimate_sampled_system_counter": "sampled system CPU minus the CityCAT process's share of all logical processors (estimate)",
     },
 }
 

@@ -944,6 +944,72 @@ class TestDurableRecords(RunnerTestCase):
         self.assertGreater(checked, 20)
 
 
+class TestContention(RunnerTestCase):
+    """EX-CR07: host contention and memory pressure."""
+
+    def run_case(self, samples: list[dict] | None, **over) -> dict:
+        d = self.root / f"c{len(list(self.root.iterdir()))}"
+        d.mkdir()
+        wd = make_workdir(d, rainfalls=(1,))
+        env = None
+        if samples is not None:
+            sp = d / "host_samples.json"
+            sp.write_text(json.dumps(samples))
+            env = {"CITYCAT_RUNNER_TEST_HOST_SAMPLES": str(sp)}
+        m = write_manifest(wd, [{"rainfall_id": 1, "config_id": 1, "mesh_mode": "none"}], {"default": {"seconds_per_output": 0.5}}, **over)
+        self.assertRun(run_runner(m, env=env), 0)
+        self.sd = sessions(wd)[-1]
+        return summary(self.sd)["R1C1"]
+
+    @unittest.skipIf(os.name == "nt", "checks the non-Windows fallbacks")
+    def test_columns_present_and_unavailable_on_non_windows(self):
+        s = self.run_case(None)
+        self.assertIn("non-Windows host", s["system_cpu_source"])
+        self.assertIn("non-Windows host", s["paging_source"])
+        self.assertIn("non-Windows host", s["page_fault_source"])
+        self.assertIn("non-Windows host", s["io_counters_source"])
+        self.assertEqual((s["page_fault_count"], s["io_read_bytes"], s["io_write_bytes"], s["mean_system_cpu_pct_excl_citycat"]), ("", "", "", ""))
+        self.assertEqual(s["contention_flag"], "not_detected_partial")
+        self.assertEqual(s["max_other_citycat_processes"], "0")
+        self.assertEqual(s["other_citycat_processes_at_launch"], "0")
+        self.assertTrue(s["priority_class"])
+        self.assertTrue(s["processor_affinity"].startswith("0x"))
+        res = [r for r in read_csv(self.sd / "resource_monitoring.csv") if r["sample_status"] != "final_after_exit"]
+        self.assertGreaterEqual(len(res), 2)
+        for r in res:
+            self.assertNotIn(" ", r["top_other_processes"], "process names only, never command lines")
+        cost = float(s["mean_sample_cost_ms"])
+        print(f"\n[EX-CR07] host-load sampling cost: mean {cost:.1f} ms per sample over {len(res)} samples "
+              f"(max {max(float(r['sample_cost_ms']) for r in res):.1f} ms)")
+        self.assertLess(cost, 2000)
+        acp.analyse_session(self.sd)
+        perf = read_csv(self.sd / "analysis" / "performance_summary.csv")[0]
+        self.assertEqual(perf["contention_flag"], "not_detected_partial")
+
+    def test_contention_flag_on_synthetic_samples(self):
+        quiet = {"system_cpu_pct": 5, "pages_input_per_s": 0, "other_citycat_processes": 0, "system_free_ram_bytes": 2**50}
+        cases = {
+            "quiet": ([quiet], "not_detected", None),
+            "busy_cpu": ([quiet | {"system_cpu_pct": 95}], "contended", "system CPU excluding CityCAT"),
+            "other_citycat": ([quiet | {"other_citycat_processes": 1}], "contended", "other CityCAT process(es) running"),
+            "low_ram": ([quiet | {"system_free_ram_bytes": 1000}], "contended", "minimum free RAM"),
+            "sustained_paging": ([quiet | {"pages_input_per_s": 500}], "contended", "sustained hard paging"),
+            "intermittent_paging": ([quiet | {"pages_input_per_s": 500}, quiet], "not_detected", None),
+        }
+        for name, (samples, flag, needle) in cases.items():
+            with self.subTest(case=name):
+                s = self.run_case(samples)
+                self.assertEqual(s["contention_flag"], flag, s["contention_reasons"])
+                if needle:
+                    self.assertIn(needle, s["contention_reasons"])
+                self.assertEqual(s["system_cpu_source"].split(" ")[0], "test_hook_synthetic")
+        # thresholds are configurable
+        s = self.run_case([quiet | {"system_cpu_pct": 95}], contention={"max_system_cpu_pct_excl_citycat": 99})
+        self.assertEqual(s["contention_flag"], "not_detected")
+        smeta = json.loads((self.sd / "session_metadata.json").read_text())
+        self.assertEqual(smeta["settings"]["contention_thresholds"]["max_system_cpu_pct_excl_citycat"], 99)
+
+
 VALIDATOR_HELPER = HERE / "validate_table.ps1"
 
 

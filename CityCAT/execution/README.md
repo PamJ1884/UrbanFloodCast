@@ -157,6 +157,10 @@ the manifest's folder.
 | `hash_inputs` | `true` | SHA-256 of all inputs in `session_metadata.json` (mesh-relevant inputs are always hashed when a mesh mode is used); with `false` there is no combined input SHA-256 and existing outputs are always blocked, never skipped |
 | `min_free_disk_gb` | – | abort pre-flight below this free space |
 | `max_runtime_seconds` | – | kill the launched process after this time; also per run |
+| `contention.max_other_citycat_processes` | `0` | `contention_flag` thresholds, see [Host contention](#host-contention-and-memory-pressure) |
+| `contention.max_system_cpu_pct_excl_citycat` | `25` | mean system CPU % excluding CityCAT above which the run is flagged |
+| `contention.min_free_ram_fraction` | `0.05` | minimum free RAM as a fraction of physical memory |
+| `contention.hard_paging_pages_per_s`, `.hard_paging_min_consecutive_samples` | `100`, `3` | sustained hard paging: this many consecutive samples at or above this rate |
 | `child_exit_wait_seconds` | `30` | how long the runner waits for the CityCAT process to exit before keeping the lock (see [Recovery](#recovery-and-durable-records)) |
 | `inputs.dem`, `.buildings`, `.green_areas` | `Domain_DEM.asc`, `Buildings.txt`, `GreenAreas.txt` | required unless set to `null` |
 | `inputs.optional` | `[]` | further files that must exist and be non-empty (e.g. `FrictionCoeffs.txt`) |
@@ -289,6 +293,46 @@ free RAM (`Win32_OperatingSystem.FreePhysicalMemory`). After exit, peak
 working set and peak commit are read once with `GetProcessMemoryInfo` on the
 still-open handle. If that fails, the last sampled `PeakWorkingSet64` is used
 and labelled as possibly missing a final-interval peak.
+
+### Host contention and memory pressure
+
+BLADES is shared, so CityCAT runtimes are only comparable with the
+surrogates when contention and paging are known. In every resource sample
+(`resource_monitoring.csv`) the runner records:
+
+| Column | Source (Windows) |
+|---|---|
+| `system_cpu_pct` | `Win32_PerfFormattedData_PerfOS_Processor` (`_Total`) `PercentProcessorTime` |
+| `system_cpu_pct_excl_citycat` | estimate: `system_cpu_pct` − 100 × ΔCPU(CityCAT) / (Δt × logical processors) |
+| `pages_input_per_s` | `Win32_PerfFormattedData_PerfOS_Memory.PagesInputPersec` (hard page faults read from disk) |
+| `other_citycat_processes` | processes named like the executable (or `CityCat`), any path, excluding this run |
+| `top_other_processes` | top 3 other processes by CPU seconds since the previous sample, `name(PID)=s`; **no command lines, no user names** (at launch: cumulative CPU) |
+| `sample_cost_ms` | time spent collecting these readings |
+
+At launch `other_citycat_processes_at_launch`, `priority_class` and
+`processor_affinity` are recorded; after exit `page_fault_count`
+(`GetProcessMemoryInfo.PageFaultCount`, soft and hard faults) and
+`io_read_bytes` / `io_write_bytes` (`GetProcessIoCounters`). The summary
+adds `mean_system_cpu_pct_excl_citycat`, `max_other_citycat_processes`,
+`max_pages_input_per_s`, `mean_sample_cost_ms` and:
+
+`contention_flag` = `contended` when **any** of: another CityCAT process ran
+(> `max_other_citycat_processes`); mean system CPU excluding CityCAT >
+`max_system_cpu_pct_excl_citycat` %; `min_system_free_ram_bytes` <
+`min_free_ram_fraction` × physical memory; at least
+`hard_paging_min_consecutive_samples` consecutive samples with ≥
+`hard_paging_pages_per_s` pages input/s. Otherwise `not_detected`,
+`not_detected_partial` (some indicators unavailable, listed in
+`contention_reasons`) or `unavailable`. Thresholds are manifest-configurable
+and recorded in `session_metadata.json` (`settings.contention_thresholds`).
+These columns are passed through to `performance_summary.csv`.
+
+On non-Windows test hosts the Windows counters are empty with a `*_source`
+saying why. Sampling cost measured on Linux (pwsh 7.7.1): about 41 ms per
+sample (process enumeration); the CIM queries on Windows add an unmeasured
+amount, recorded per sample in `sample_cost_ms`. The test suite feeds
+synthetic host samples through `CITYCAT_RUNNER_TEST_HOST_SAMPLES` (a JSON
+list); never set it for real runs.
 
 ## Timing definitions
 
@@ -623,7 +667,7 @@ Executed on 2026-12-19 (Round 1 corrections re-run on 2026-12-22, Round 1.1, 1.2
 | Test | Where | Result |
 |---|---|---|
 | `test_analyse_citycat_performance.py` (54 tests: phases, midnight rollover with full and time-only dates, incomplete runs, missing entries, invalid timestamps, non-monotonic and duplicate entries, 60/90 s frequencies, stale and mismatched logs, unrecognised events, write/solver estimates, schema, session reconciliation; Round 1: output comparison incl. header-only, NaN/negative depth, truncated, duplicate/unexpected indices, malformed rows, overflow, Windows non-finite tokens, max-depth, tolerances, 400-cell case; timing QC incl. exclusion of other-run entries, stale/non-monotonic/UTC-offset/missing log, negative estimates, provenance; Round 1.1: max-depth row count vs RSL and `--expected-cells`, max-depth missing in both and `--no-max-depth`, coordinate set vs T0 for RSL and max-depth, same-directory refusal) | Linux | 54/54 pass |
-| `test_run_citycat_batch.py` (77 tests, mock CityCAT: create/reuse, variable frequency, flat/legacy, quick/full, validate-only, backup, exit codes, missing/empty/invalid/NaN outputs, crash, timeout, launch failure, duplicate IDs, missing inputs, executable hash, no-overwrite, stale log, mesh reuse gating and incompatibility, explicit mesh files, concurrent runner, SIGINT, SIGKILL and stale-lock recovery, CSV schema; Round 1: existing unverified/previously validated outputs, changed outputs or config after validation, failed-run leftovers, pre-existing max-depth file, `-ValidateOnly` skip/block report, old registry schema, overhead columns; Round 1.1: changed DEM, changed green areas, input hashes unavailable, quick validation then full; Round 2 EX-CR01: compiled row validator (15 non-finite/overflow tokens, 8 malformed-row kinds, negative depth vs tolerance, off-grid, outside extent, duplicates, reordered rows, max-depth cell set, ≥ 200 MB file with memory bound and throughput), full validation through the runner (interior malformed rows, interior non-finite and overflow, negative depth beyond/within tolerance, off-grid/outside/duplicate/reordered coordinates, max-depth missing/malformed/inconsistent, expected_active_cells, duplicate and unexpected indices, DEM required, interrupted run quick only); EX-CR03: optional spatial input added/removed/modified, input modified after pre-flight, create with exit 0 but invalid outputs, quick-validated create, mesh modified during reuse, single mesh file and a no-flag run that modifies it, conservative config comparison and recorded relaxation, explicit files flag and first-use hashing, spatial initial water level declaration; EX-CR04: execution-plan transitions, injected runner exception, child still running keeps the lock, hard-kill recovery of pending and running runs with incremental observations, ISO dates in every JSON file) | Linux, **pwsh 7.7.1** | 77/77 pass |
+| `test_run_citycat_batch.py` (79 tests, mock CityCAT: create/reuse, variable frequency, flat/legacy, quick/full, validate-only, backup, exit codes, missing/empty/invalid/NaN outputs, crash, timeout, launch failure, duplicate IDs, missing inputs, executable hash, no-overwrite, stale log, mesh reuse gating and incompatibility, explicit mesh files, concurrent runner, SIGINT, SIGKILL and stale-lock recovery, CSV schema; Round 1: existing unverified/previously validated outputs, changed outputs or config after validation, failed-run leftovers, pre-existing max-depth file, `-ValidateOnly` skip/block report, old registry schema, overhead columns; Round 1.1: changed DEM, changed green areas, input hashes unavailable, quick validation then full; Round 2 EX-CR01: compiled row validator (15 non-finite/overflow tokens, 8 malformed-row kinds, negative depth vs tolerance, off-grid, outside extent, duplicates, reordered rows, max-depth cell set, ≥ 200 MB file with memory bound and throughput), full validation through the runner (interior malformed rows, interior non-finite and overflow, negative depth beyond/within tolerance, off-grid/outside/duplicate/reordered coordinates, max-depth missing/malformed/inconsistent, expected_active_cells, duplicate and unexpected indices, DEM required, interrupted run quick only); EX-CR03: optional spatial input added/removed/modified, input modified after pre-flight, create with exit 0 but invalid outputs, quick-validated create, mesh modified during reuse, single mesh file and a no-flag run that modifies it, conservative config comparison and recorded relaxation, explicit files flag and first-use hashing, spatial initial water level declaration; EX-CR04: execution-plan transitions, injected runner exception, child still running keeps the lock, hard-kill recovery of pending and running runs with incremental observations, ISO dates in every JSON file; EX-CR07: contention columns present and unavailable with source on Linux, sampling cost, `contention_flag` on synthetic samples (quiet, busy CPU, other CityCAT, low RAM, sustained and intermittent paging, configurable threshold)) | Linux, **pwsh 7.7.1** | 79/79 pass |
 | `compare-outputs` and `log` on real CityCAT outputs of the 400-cell infiltration box (`03_experiments/CityCAT_Box_exp/citycat_infiltration_test`, 7200 s / 60 s, 121 outputs; read only) | Linux | R1C1 vs a byte copy EQUAL (121 × 400 + max-depth, max-depth cells = T0 cells); same directory refused (exit 2); C1 vs C2 DIFFERENT; `--expected-cells 399` DIFFERENT; log `timing_qc_status = ok` |
 | PSScriptAnalyzer 1.25.0 `PSUseCompatibleSyntax` (5.1), `PSUseCompatibleCommands` / `PSUseCompatibleTypes` (profile `win-48_x64_10.0.17763.0_5.1…framework`) | Linux, static | no findings (the rules were confirmed to flag `??`, `-AsHashtable` and `Path.GetRelativePath`) |
 | `CityCatTableValidator.cs` compiled with Roslyn under C# 5 language rules (the C# version of Windows PowerShell 5.1 `Add-Type`) | Linux, static | 0 diagnostics (control with C# 6 features rejected) |

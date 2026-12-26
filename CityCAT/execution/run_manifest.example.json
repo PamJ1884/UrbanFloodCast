@@ -40,6 +40,13 @@
     "reuse_validated_for_executable_sha256": [],
     "allow_unvalidated_reuse": true
   },
+  "contention": {
+    "max_other_citycat_processes": 0,
+    "max_system_cpu_pct_excl_citycat": 25,
+    "min_free_ram_fraction": 0.05,
+    "hard_paging_pages_per_s": 100,
+    "hard_paging_min_consecutive_samples": 3
+  },
   "backup": {
     "enabled": false,
     "destination": "",
