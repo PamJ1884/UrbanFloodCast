@@ -918,12 +918,16 @@ function Get-MeshInputState {
     <# Current state of every mesh-relevant input: 'sha256:<hex>' when the
        file exists, 'absent' otherwise, so that adding or removing an
        optional input changes the fingerprint as well as modifying one.
-       Hashes are always recomputed (never cached). #>
-    param($Ctx)
+       Hashes are recomputed; only pre-flight passes $Cache (path -> SHA-256
+       computed moments earlier for the same files). #>
+    param($Ctx, $Cache = $null)
     $state = [ordered]@{}
     foreach ($in in $Ctx.MeshInputSpecs) {
         if ($in.declared_null) { $state[$in.key] = 'declared_null'; continue }
-        if (Test-Path -LiteralPath $in.path -PathType Leaf) { $state[$in.key] = 'sha256:' + (Get-Sha256 $in.path) }
+        if (Test-Path -LiteralPath $in.path -PathType Leaf) {
+            if ($Cache -and $Cache.ContainsKey($in.path)) { $state[$in.key] = 'sha256:' + $Cache[$in.path] }
+            else { $state[$in.key] = 'sha256:' + (Get-Sha256 $in.path) }
+        }
         else { $state[$in.key] = 'absent' }
     }
     return $state
@@ -2403,7 +2407,9 @@ function Invoke-Main {
         $inputList = @()
         # Lines of the combined input-set SHA-256 (registry inputs_sha256):
         # one per declared input, absent (declared null) inputs included.
-        $inputSetLines = @('input-set-v1')
+        # v2 (Round 2.1): also every mesh-relevant / auto-detected input (present
+        # with its SHA-256 or absent), so v1 registry entries no longer match.
+        $inputSetLines = @('input-set-v2')
         $inputSetUnavailable = @()
         if (-not $hashInputs) { $inputSetUnavailable += 'hash_inputs is false' }
         foreach ($k in $declared.Keys) {
@@ -2444,18 +2450,6 @@ function Invoke-Main {
             elseif ($null -eq $entry.sha256) { $inputSetLines += ('{0}|{1}|<not_hashed>' -f $in.key, $in.name); $inputSetUnavailable += "input '$($in.key)' not hashed" }
             else { $inputSetLines += ('{0}|{1}|{2}' -f $in.key, $in.name, $entry.sha256) }
         }
-        if ($inputSetUnavailable.Count -eq 0) {
-            $isl = [string[]]$inputSetLines
-            [System.Array]::Sort($isl, [System.StringComparer]::Ordinal)
-            $sha = [System.Security.Cryptography.SHA256]::Create()
-            try { $ctx.InputSetSha = -join ($sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes(($isl -join "`n"))) | ForEach-Object { $_.ToString('x2') }) } finally { $sha.Dispose() }
-            $ctx.InputSetUnavailable = ''
-        } else {
-            $ctx.InputSetSha = ''
-            $ctx.InputSetUnavailable = ($inputSetUnavailable | Select-Object -Unique) -join ', '
-            $pfWarn += "combined input SHA-256 unavailable ($($ctx.InputSetUnavailable)): existing outputs can never be skipped as previously validated"
-        }
-        $session.inputs_sha256 = $ctx.InputSetSha
 
         # Mesh-relevant inputs: DEM, buildings, green areas, FrictionCoeffs.txt,
         # Spatial_GreenAreas.txt (auto-detected by name), spatial rainfall and
@@ -2481,10 +2475,29 @@ function Invoke-Main {
                 if ($ctx.InputNames -notcontains $nm) { $ctx.InputNames += $nm }
             }
         }
-        if ($needMeshHashes) {
-            $ctx.MeshInputState = Get-MeshInputState $ctx
+        # Their state (present with SHA-256, absent or declared null) is computed
+        # for every run, whatever its mesh_mode: it enters the combined input
+        # SHA-256 of the run registry as well as the mesh fingerprint.
+        if ($needMeshHashes -or $hashInputs) {
+            $hashCache = @{}
+            foreach ($ik in $session.inputs.Keys) { $ie = $session.inputs[$ik]; if ($ie.sha256) { $hashCache[$ie.path] = $ie.sha256 } }
+            $ctx.MeshInputState = Get-MeshInputState $ctx $hashCache
             $session.mesh_inputs = $ctx.MeshInputState
+            foreach ($mk in $ctx.MeshInputState.Keys) { $inputSetLines += ('detected:{0}|{1}' -f $mk, $ctx.MeshInputState[$mk]) }
         }
+        if ($inputSetUnavailable.Count -eq 0) {
+            $isl = [string[]]$inputSetLines
+            [System.Array]::Sort($isl, [System.StringComparer]::Ordinal)
+            $sha = [System.Security.Cryptography.SHA256]::Create()
+            try { $ctx.InputSetSha = -join ($sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes(($isl -join "`n"))) | ForEach-Object { $_.ToString('x2') }) } finally { $sha.Dispose() }
+            $ctx.InputSetUnavailable = ''
+        } else {
+            $ctx.InputSetSha = ''
+            $ctx.InputSetUnavailable = ($inputSetUnavailable | Select-Object -Unique) -join ', '
+            $pfWarn += "combined input SHA-256 unavailable ($($ctx.InputSetUnavailable)): existing outputs can never be skipped as previously validated"
+        }
+        $session.inputs_sha256 = $ctx.InputSetSha
+
         if ($null -ne (Get-Prop $meshCfg 'compatibility_config_elements')) {
             $pfWarn += 'mesh.compatibility_config_elements is obsolete and ignored: all config elements except SimulationRunTime, OutputFrequency and RainfallData are compared (relax only with mesh.ignore_config_elements)'
         }

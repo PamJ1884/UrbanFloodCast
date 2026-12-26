@@ -1488,6 +1488,57 @@ class TestExistingOutputs(RunnerTestCase):
         self.assertEqual((reg[-1]["run_status"], reg[-1]["inputs_sha256"]), ("completed_validated", ""))
         self.assert_blocked_after_change(wd2, m2, "combined input SHA-256 unavailable")
 
+    def test_r21_autodetected_inputs_in_registry_fingerprint(self):
+        """Round 2.1: FrictionCoeffs.txt / Spatial_GreenAreas.txt are part of inputs_sha256 (any mesh_mode)."""
+        friction = "1\n0.03 4 0 0 0 5 5 5 5 0\n"
+        cases = {
+            "unchanged": (lambda w: None, None),
+            "friction_added": (lambda w: (w / "FrictionCoeffs.txt").write_text(friction), "combined input SHA-256 differs"),
+            "spatial_green_added": (lambda w: (w / "Spatial_GreenAreas.txt").write_text("1\n"), "combined input SHA-256 differs"),
+        }
+        for name, (change, needle) in cases.items():
+            with self.subTest(case=name):
+                d = self.root / name
+                d.mkdir()
+                wd = make_workdir(d, rainfalls=(1,))
+                m = self.one_run(wd)
+                self.assertRun(run_runner(m), 0)
+                change(wd)
+                if needle is None:
+                    self.assertRun(run_runner(m), 0)
+                    self.assertEqual(summary(sessions(wd)[-1])["R1C1"]["run_status"], "skipped_previously_validated")
+                else:
+                    self.assert_blocked_after_change(wd, m, needle)
+        # mesh created with the friction file present: modifying or removing it blocks the skip
+        for name in ("friction_modified", "friction_removed"):
+            with self.subTest(case=name):
+                d = self.root / name
+                d.mkdir()
+                wd = make_workdir(d, rainfalls=(1,))
+                (wd / "FrictionCoeffs.txt").write_text(friction)
+                m = self.one_run(wd)
+                self.assertRun(run_runner(m), 0)
+                smeta = json.loads((sessions(wd)[-1] / "session_metadata.json").read_text())
+                self.assertTrue(smeta["mesh_inputs"]["friction_coeffs"].startswith("sha256:"))  # computed for a mesh_mode none run
+                if name == "friction_modified":
+                    (wd / "FrictionCoeffs.txt").write_text(friction.replace("0.03", "0.05"))
+                else:
+                    (wd / "FrictionCoeffs.txt").unlink()
+                self.assert_blocked_after_change(wd, m, "combined input SHA-256 differs")
+
+    def test_r21_v1_registry_entries_no_longer_match(self):
+        wd = make_workdir(self.root, rainfalls=(1,))
+        m = self.one_run(wd)
+        self.assertRun(run_runner(m), 0)
+        reg = wd / "citycat_runner_logs" / "run_registry.csv"
+        rows = read_csv(reg)
+        rows[0]["inputs_sha256"] = "0" * 64  # an entry written with the v1 input-set hash
+        with open(reg, "w", newline="", encoding="utf-8") as fh:
+            w = csv.DictWriter(fh, fieldnames=list(rows[0]), lineterminator="\r\n")
+            w.writeheader()
+            w.writerows(rows)
+        self.assert_blocked_after_change(wd, m, "combined input SHA-256 differs")
+
     def test_r11_quick_validation_does_not_qualify_for_skip(self):
         wd = make_workdir(self.root, rainfalls=(1,))
         self.assertRun(run_runner(self.one_run(wd, rsl_validation_level="quick")), 0)
