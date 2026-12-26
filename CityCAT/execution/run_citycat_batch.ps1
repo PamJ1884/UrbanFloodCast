@@ -114,7 +114,8 @@ $script:ObservationColumns = @(
 $script:RegistryColumns = @(
     'recorded_utc', 'session_id', 'experiment_id', 'run_id', 'rainfall_id', 'config_id',
     'run_status', 'output_directory',
-    'executable_sha256', 'config_sha256', 'rainfall_sha256', 'output_file_count', 'output_fingerprint'
+    'executable_sha256', 'config_sha256', 'rainfall_sha256', 'inputs_sha256',
+    'validation_level', 'hydro_qc_status', 'output_file_count', 'output_fingerprint'
 )
 
 # ---------------------------------------------------------------------------
@@ -888,6 +889,7 @@ function Complete-Run {
             experiment_id = $Ctx.ExperimentId; run_id = $Run.run_id; rainfall_id = $Run.rainfall_id
             config_id = $Run.config_id; run_status = $Row.run_status; output_directory = $Row.output_directory
             executable_sha256 = $Ctx.ExeSha; config_sha256 = (Get-Prop $Plan 'config_sha256'); rainfall_sha256 = (Get-Prop $Plan 'rainfall_sha256')
+            inputs_sha256 = $Ctx.InputSetSha; validation_level = $Ctx.ValidationLevel; hydro_qc_status = $Row.hydro_qc_status
             output_file_count = $files.Count; output_fingerprint = (Get-OutputFingerprint $files) })
     }
     Write-RunnerEvent ("{0}: {1} (exit={2}, wall={3}s, outputs {4}/{5})" -f $Run.run_id, $Row.run_status, (Format-Value $Row.exit_code), (Format-Value $Row.wall_clock_s), (Format-Value $Row.valid_outputs), (Format-Value $Row.expected_outputs))
@@ -931,10 +933,13 @@ function Get-OutputFingerprint {
 
 function Find-ValidatedRegistryEntry {
     <# A registry entry qualifies only if it is completed_validated for the
-       same rainfall/config with the same executable, config and rainfall
-       SHA-256 and the output files are unchanged since it was recorded. #>
+       same rainfall/config with the same executable, config, rainfall and
+       combined input-set SHA-256, was validated at level full with
+       hydro_qc_status pass, and the output files are unchanged since it was
+       recorded. Without a combined input SHA-256 nothing qualifies. #>
     param($Ctx, $Run, $Plan, $Files)
     $res = @{ match = $null; reason = 'run_registry.csv does not exist' }
+    if (-not $Ctx.InputSetSha) { $res.reason = "combined input SHA-256 unavailable ($($Ctx.InputSetUnavailable)); previous validation cannot be matched to the current inputs"; return $res }
     if (-not (Test-Path -LiteralPath $Ctx.RegistryCsv -PathType Leaf)) { return $res }
     $fp = Get-OutputFingerprint $Files
     $cands = @(Import-Csv -LiteralPath $Ctx.RegistryCsv | Where-Object {
@@ -947,6 +952,9 @@ function Find-ValidatedRegistryEntry {
         if ($e.executable_sha256 -ne $Ctx.ExeSha) { $m += 'executable SHA-256 differs' }
         if ($e.config_sha256 -ne (Get-Prop $Plan 'config_sha256')) { $m += 'config SHA-256 differs' }
         if ($e.rainfall_sha256 -ne (Get-Prop $Plan 'rainfall_sha256')) { $m += 'rainfall SHA-256 differs' }
+        if ($e.inputs_sha256 -ne $Ctx.InputSetSha) { $m += 'combined input SHA-256 differs (DEM, buildings, green areas, optional or spatial rainfall inputs changed, or the declared input set differs)' }
+        if ($e.validation_level -ne 'full') { $m += "validated at level '$($e.validation_level)', only full qualifies" }
+        if ($e.hydro_qc_status -ne 'pass') { $m += "hydro_qc_status '$($e.hydro_qc_status)', only pass qualifies" }
         if ($e.output_fingerprint -ne $fp -or $e.output_file_count -ne [string]$Files.Count) { $m += 'output files changed since validation (names, sizes or last-write times differ)' }
         if ($m.Count -eq 0) { $res.match = $e; $res.reason = "validated in session $($e.session_id) at $($e.recorded_utc)"; return $res }
         $why += "session $($e.session_id): $($m -join ', ')"
@@ -1589,6 +1597,7 @@ function Invoke-Main {
         MeshConfigElements = @(@(Get-Prop $meshCfg 'compatibility_config_elements' @('BuildingsAlgorithm')) | ForEach-Object { [string]$_ })
         ReuseValidatedHashes = @(@(Get-Prop $meshCfg 'reuse_validated_for_executable_sha256' @()) | ForEach-Object { ([string]$_).ToLowerInvariant() })
         AllowUnvalidatedReuse = [bool](Get-Prop $meshCfg 'allow_unvalidated_reuse' $false)
+        InputSetSha = ''; InputSetUnavailable = 'not computed'
         MeshInputHashes = [ordered]@{}; MeshInputPaths = @(); InputNames = @(); DemHeader = $null
         BackupEnabled = [bool](Get-Prop $backupCfg 'enabled' $false)
         BackupRoot = [string](Get-Prop $backupCfg 'destination' '')
@@ -1651,8 +1660,13 @@ function Invoke-Main {
         $optional = @(Get-Prop $inputsCfg 'optional' @())
         $meshRelevantOptional = @(@(Get-Prop $inputsCfg 'mesh_relevant_optional' @()) | ForEach-Object { [string]$_ })
         $inputList = @()
+        # Lines of the combined input-set SHA-256 (registry inputs_sha256):
+        # one per declared input, absent (declared null) inputs included.
+        $inputSetLines = @('input-set-v1')
+        $inputSetUnavailable = @()
+        if (-not $hashInputs) { $inputSetUnavailable += 'hash_inputs is false' }
         foreach ($k in $declared.Keys) {
-            if ($null -eq $declared[$k] -or [string]$declared[$k] -eq '') { $pfWarn += "input '$k' declared null: not checked"; continue }
+            if ($null -eq $declared[$k] -or [string]$declared[$k] -eq '') { $pfWarn += "input '$k' declared null: not checked"; $inputSetLines += ('{0}|<declared_null>' -f $k); continue }
             $inputList += @{ key = $k; name = [string]$declared[$k]; mesh = $true }
         }
         foreach ($o in $optional) { $inputList += @{ key = 'optional:' + [string]$o; name = [string]$o; mesh = ($meshRelevantOptional -contains [string]$o) } }
@@ -1685,7 +1699,22 @@ function Invoke-Main {
                 }
             }
             $session.inputs[$in.key] = $entry
+            if (-not $entry.exists) { $inputSetLines += ('{0}|{1}|<missing>' -f $in.key, $in.name); $inputSetUnavailable += "input '$($in.key)' missing" }
+            elseif ($null -eq $entry.sha256) { $inputSetLines += ('{0}|{1}|<not_hashed>' -f $in.key, $in.name); $inputSetUnavailable += "input '$($in.key)' not hashed" }
+            else { $inputSetLines += ('{0}|{1}|{2}' -f $in.key, $in.name, $entry.sha256) }
         }
+        if ($inputSetUnavailable.Count -eq 0) {
+            $isl = [string[]]$inputSetLines
+            [System.Array]::Sort($isl, [System.StringComparer]::Ordinal)
+            $sha = [System.Security.Cryptography.SHA256]::Create()
+            try { $ctx.InputSetSha = -join ($sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes(($isl -join "`n"))) | ForEach-Object { $_.ToString('x2') }) } finally { $sha.Dispose() }
+            $ctx.InputSetUnavailable = ''
+        } else {
+            $ctx.InputSetSha = ''
+            $ctx.InputSetUnavailable = ($inputSetUnavailable | Select-Object -Unique) -join ', '
+            $pfWarn += "combined input SHA-256 unavailable ($($ctx.InputSetUnavailable)): existing outputs can never be skipped as previously validated"
+        }
+        $session.inputs_sha256 = $ctx.InputSetSha
         if ($layout -eq 'flat' -and -not (Test-Path -LiteralPath $ctx.FlatDir -PathType Container)) { $pfErr += "flat_output_directory does not exist: $($ctx.FlatDir)" }
         if (Test-Path -LiteralPath $ctx.RegistryCsv -PathType Leaf) {
             $sr = New-Object System.IO.StreamReader($ctx.RegistryCsv)

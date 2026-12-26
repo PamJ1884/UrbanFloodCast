@@ -255,17 +255,24 @@ def write_rsl(d: Path, k: int, *, r: int = 1, depth: str = "0.010", cells: int =
     return f
 
 
-def write_max_depth(d: Path, r: int = 1, cells: int = 3, depth: str = "0.010") -> Path:
+def write_max_depth(d: Path, r: int = 1, cells: int = 3, depth: str = "0.010", rows: list[str] | None = None) -> Path:
+    d.mkdir(parents=True, exist_ok=True)
     f = d / f"R{r}_C1_max_depth.csv"
     with open(f, "w", newline="") as fh:
         fh.write("XCen,YCen,Depth\r\n")
-        for i in range(cells):
-            fh.write(f"{446342.5 + 5 * i:.3f},129217.500,{depth}\r\n")
+        if rows is None:
+            rows = [f"{446342.5 + 5 * i:.3f},129217.500,{depth}" for i in range(cells)]
+        for line in rows:
+            fh.write(line + "\r\n")
     return f
 
 
 def compare(a: Path, b: Path, n: int | None = 2, freq: float = 300.0, **kw) -> int:
+    """Round 1.1: the max-depth file is now required unless no_max_depth. Most
+    tests here exercise RSL checks only, so the helper defaults to
+    no_max_depth=True; max-depth tests pass no_max_depth=False."""
     expected = [(k, k * freq) for k in range(n)] if n is not None else None
+    kw.setdefault("no_max_depth", True)
     return acp.compare_outputs(a, b, expected=expected, **kw)
 
 
@@ -469,11 +476,12 @@ class TestCompareOutputs(unittest.TestCase):
     def test_400_cell_experiment(self):
         """EXP_RAIN_QC_01_NewBuild: 900 s, output every 300 s -> T0..T3, 400 cells (20 x 20)."""
         def grid(d: Path, r: int, cells: int = 400) -> None:
+            xy = [(446342.5 + 5 * (i // 20), 129217.5 + 5 * (i % 20)) for i in range(cells)]
             for k in range(4):
-                rows = [f"{446342.5 + 5 * (i // 20):.3f} {129217.5 + 5 * (i % 20):.3f} {0.001 * k:.3f} 0.000 0.000"
-                        for i in range(cells)]
-                write_rsl(d, k, r=r, rows=rows)
-            write_max_depth(d, r=r)
+                write_rsl(d, k, r=r, rows=[f"{x:.3f} {y:.3f} {0.001 * k:.3f} 0.000 0.000" for x, y in xy])
+            # Round 1.1: the max-depth file must cover the same 400 cells (v1 of this
+            # test wrote a 3-row max-depth file, which EX-CR02 3a now rejects).
+            write_max_depth(d, r=r, rows=[f"{x:.3f},{y:.3f},0.003" for x, y in xy])
         grid(self.a, 1)
         grid(self.b, 2)
         args = ["compare-outputs", "--dir-a", str(self.a), "--dir-b", str(self.b), "--runtime", "900",
@@ -489,6 +497,84 @@ class TestCompareOutputs(unittest.TestCase):
         grid(d, 2, cells=399)
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(acp.main(args[:2] + [str(c), "--dir-b", str(d)] + args[5:]), 1)
+
+    # -- Round 1.1 regressions
+    def test_r11_3a_max_depth_row_count(self):
+        """Two 7-row max-depth files passed with --expected-cells 400."""
+        rows400 = [f"{1000 + i}.000 2000.000 0.010 0.000 0.000" for i in range(400)]
+        for d, r in ((self.a, 1), (self.b, 2)):
+            for k in range(2):
+                write_rsl(d, k, r=r, rows=rows400)
+            write_max_depth(d, r=r, rows=[f"{1000 + i}.000,2000.000,0.010" for i in range(7)])
+        out = self.root / "x.csv"
+        self.assertEqual(compare(self.a, self.b, expected_cells=400, no_max_depth=False, out_csv=out), 1)
+        md = [r for r in read_rows(out) if r["kind"] == "max_depth"][0]
+        self.assertEqual(md["status"], "different")
+        self.assertIn("a: 7 rows, expected 400 cells", md["reasons"])
+        # without --expected-cells the mismatch with the RSL row count still fails
+        self.assertEqual(compare(self.a, self.b, no_max_depth=False, out_csv=out), 1)
+        md = [r for r in read_rows(out) if r["kind"] == "max_depth"][0]
+        self.assertIn("a: max-depth has 7 rows, RSL outputs have 400", md["reasons"])
+        for d, r in ((self.a, 1), (self.b, 2)):
+            write_max_depth(d, r=r, rows=[f"{1000 + i}.000,2000.000,0.010" for i in range(400)])
+        self.assertEqual(compare(self.a, self.b, expected_cells=400, no_max_depth=False), 0)
+
+    def test_r11_3b_max_depth_missing_in_both(self):
+        self.pair(n=2)
+        out = self.root / "x.csv"
+        self.assertEqual(compare(self.a, self.b, no_max_depth=False, out_csv=out), 1)
+        md = [r for r in read_rows(out) if r["kind"] == "max_depth"][0]
+        self.assertIn("missing in both directories", md["reasons"])
+        self.assertEqual(compare(self.a, self.b, no_max_depth=True), 0)
+        base = ["compare-outputs", "--dir-a", str(self.a), "--dir-b", str(self.b), "--runtime", "300", "--frequency", "300"]
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(acp.main(base), 1)
+            self.assertEqual(acp.main(base + ["--no-max-depth"]), 0)
+
+    def test_r11_3c_coordinate_set_differs_from_t0(self):
+        t0 = ["1.000 1.000 0.1 0 0", "2.000 1.000 0.1 0 0", "3.000 1.000 0.1 0 0"]
+        t1 = ["1.000 1.000 0.1 0 0", "2.000 1.000 0.1 0 0", "9.000 9.000 0.1 0 0"]  # same in A and B, not T0's cells
+        for d, r in ((self.a, 1), (self.b, 2)):
+            write_rsl(d, 0, r=r, rows=t0)
+            write_rsl(d, 1, r=r, rows=t1)
+            write_max_depth(d, r=r, rows=[x.replace(" ", ",", 2).rsplit(" ", 2)[0] for x in t0])
+        out = self.root / "x.csv"
+        self.assertEqual(compare(self.a, self.b, no_max_depth=False, out_csv=out), 1)
+        t1row = [r for r in read_rows(out) if r["output_index"] == "1"][0]
+        self.assertEqual(t1row["coordinate_mismatches"], "0")  # A and B agree row by row
+        self.assertEqual((t1row["coordinates_not_in_reference_a"], t1row["coordinate_set_reference_a"]), ("1", "T0"))
+        self.assertIn("coordinate set differs from T0 of the same directory", t1row["reasons"])
+        # max-depth with a cell that T0 does not have
+        for d, r in ((self.a, 1), (self.b, 2)):
+            write_rsl(d, 1, r=r, rows=list(reversed(t0)))  # same set, other order: fine
+            write_max_depth(d, r=r, rows=["1.000,1.000,0.1", "2.000,1.000,0.1", "3.000,7.000,0.1"])
+        self.assertEqual(compare(self.a, self.b, no_max_depth=False, out_csv=out), 1)
+        rows = read_rows(out)
+        self.assertEqual([r["status"] for r in rows if r["kind"] == "rsl"], ["equal_within_tolerance"] * 2)
+        md = [r for r in rows if r["kind"] == "max_depth"][0]
+        self.assertIn("coordinate set differs from T0", md["reasons"])
+        for d, r in ((self.a, 1), (self.b, 2)):
+            write_max_depth(d, r=r, rows=["3.000,1.000,0.1", "1.000,1.000,0.1", "2.000,1.000,0.1"])
+        self.assertEqual(compare(self.a, self.b, no_max_depth=False), 0)
+
+    def test_r11_same_directory_rejected(self):
+        self.pair(n=2)
+        base = ["--runtime", "300", "--frequency", "300", "--no-max-depth"]
+        alias = self.root / "a_alias"
+        alias.symlink_to(self.a, target_is_directory=True)
+        for dir_b, extra in ((self.a, []), (self.root / "a" / ".." / "a", []), (alias, []),
+                             (self.a, ["--prefix-a", "R1_C1", "--prefix-b", "R1_C1"])):
+            with self.subTest(dir_b=str(dir_b), extra=extra), contextlib.redirect_stderr(io.StringIO()) as err, \
+                    self.assertRaises(SystemExit) as cm:
+                acp.main(["compare-outputs", "--dir-a", str(self.a), "--dir-b", str(dir_b)] + base + extra)
+            self.assertEqual(cm.exception.code, 2)
+            self.assertIn("same directory with the same prefix", err.getvalue())
+        # two different runs in one directory are allowed with different prefixes
+        for k in range(2):
+            write_rsl(self.a, k, r=2)
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(acp.main(["compare-outputs", "--dir-a", str(self.a), "--dir-b", str(self.a),
+                                       "--prefix-a", "R1_C1", "--prefix-b", "R2_C1"] + base), 0)
 
 
 class TestTimingQC(unittest.TestCase):

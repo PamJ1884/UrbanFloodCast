@@ -50,7 +50,9 @@ import argparse
 import csv
 import json
 import math
+import os
 import re
+import struct
 import sys
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
@@ -820,7 +822,8 @@ COMPARE_COLUMNS = [
     "rows_a", "rows_b", "header_time_a", "header_time_b",
     "malformed_rows_a", "malformed_rows_b", "nonfinite_rows_a", "nonfinite_rows_b",
     "negative_depth_rows_a", "negative_depth_rows_b", "duplicate_coordinates_a", "duplicate_coordinates_b",
-    "coordinate_mismatches", "max_abs_diff_depth", "max_abs_diff_vx", "max_abs_diff_vy",
+    "coordinate_mismatches", "coordinate_set_reference_a", "coordinate_set_reference_b",
+    "coordinates_not_in_reference_a", "coordinates_not_in_reference_b", "max_abs_diff_depth", "max_abs_diff_vx", "max_abs_diff_vy",
     "abs_tol_depth", "abs_tol_velocity", "neg_depth_tol", "expected_cells", "expected_outputs",
 ]
 
@@ -885,7 +888,10 @@ class _Side:
         self.negative = 0
         self.duplicates = 0
         self.first_bad: list[str] = []
-        self._seen: set[int] = set()
+        # Exact coordinate keys (IEEE-754 bytes of x and y): no hash collisions.
+        self.seen: set[bytes] = set()
+        self.ref: set[bytes] | None = None
+        self.not_in_ref = 0
 
     def note(self, msg: str) -> None:
         if len(self.first_bad) < 3:
@@ -903,14 +909,14 @@ class _Side:
             self.nonfinite += 1
             self.note(f"line {line_no} non-finite")
         if vals[0] is not None and vals[1] is not None:
-            # 64-bit hash of the coordinate pair: a collision can only produce
-            # a false 'duplicate' (fail-safe), never hide a real one.
-            h = hash((vals[0], vals[1]))
-            if h in self._seen:
+            key = struct.pack("<dd", vals[0] + 0.0, vals[1] + 0.0)  # +0.0 folds -0.0 into 0.0
+            if key in self.seen:
                 self.duplicates += 1
                 self.note(f"line {line_no} duplicate coordinates")
             else:
-                self._seen.add(h)
+                self.seen.add(key)
+                if self.ref is not None and key not in self.ref:
+                    self.not_in_ref += 1
         if vals[2] is not None and vals[2] < -neg_tol:
             self.negative += 1
             self.note(f"line {line_no} depth {vals[2]} < -{neg_tol}")
@@ -919,9 +925,13 @@ class _Side:
 
 def compare_table_files(a: Path, b: Path, *, kind: str, expected_time: float | None, minutes_a: str | None,
                         minutes_b: str | None, tol_depth: float, tol_vel: float, neg_tol: float,
-                        expected_cells: int | None) -> dict:
+                        expected_cells: int | None, ref_a: tuple[str, set[bytes]] | None = None,
+                        ref_b: tuple[str, set[bytes]] | None = None) -> dict:
     """Stream two RSL (kind='rsl') or max-depth (kind='max_depth') files row by
-    row. Never raises on malformed content: every problem becomes a reason."""
+    row. Never raises on malformed content: every problem becomes a reason.
+    ref_a/ref_b = (label, coordinate set) of the reference output of the same
+    directory (its first RSL file): this file's coordinate set must equal it.
+    The returned '_seen_a'/'_seen_b' are this file's coordinate sets."""
     rsl = kind == "rsl"
     nfields, sep = (5, None) if rsl else (3, ",")
     res: dict[str, Any] = {"kind": kind, "file_a": a.name, "file_b": b.name, "expected_time_s": expected_time,
@@ -931,6 +941,8 @@ def compare_table_files(a: Path, b: Path, *, kind: str, expected_time: float | N
     n_compared = 0
     reasons: list[str] = []
     sa, sb = _Side(), _Side()
+    sa.ref = ref_a[1] if ref_a else None
+    sb.ref = ref_b[1] if ref_b else None
     try:
         with open(a, encoding="utf-8", errors="replace", newline=None) as fa, \
                 open(b, encoding="utf-8", errors="replace", newline=None) as fb:
@@ -990,8 +1002,15 @@ def compare_table_files(a: Path, b: Path, *, kind: str, expected_time: float | N
             reasons.append(f"{side}: {s.negative} row(s) with depth < -{neg_tol}")
         if s.duplicates:
             reasons.append(f"{side}: {s.duplicates} duplicate coordinate pair(s)")
-        if rsl and expected_cells is not None and s.rows != expected_cells:
+        if expected_cells is not None and s.rows != expected_cells:
             reasons.append(f"{side}: {s.rows} rows, expected {expected_cells} cells")
+        ref = ref_a if side == "a" else ref_b
+        if ref is not None:
+            res[f"coordinate_set_reference_{side}"] = ref[0]
+            res[f"coordinates_not_in_reference_{side}"] = s.not_in_ref
+            if s.not_in_ref or len(s.seen) != len(ref[1]):
+                reasons.append(f"{side}: coordinate set differs from {ref[0]} of the same directory "
+                               f"({s.not_in_ref} coordinate(s) not in {ref[0]}; {len(s.seen)} vs {len(ref[1])} unique)")
     if sa.rows != sb.rows:
         reasons.append(f"row counts differ (a {sa.rows}, b {sb.rows})")
     if res["coordinate_mismatches"]:
@@ -1008,6 +1027,7 @@ def compare_table_files(a: Path, b: Path, *, kind: str, expected_time: float | N
                 res[f"max_abs_diff_{col}"] = None
     res["reasons"] = reasons[:MAX_REASONS] + ([f"... {len(reasons) - MAX_REASONS} more"] if len(reasons) > MAX_REASONS else [])
     res["status"] = "different" if reasons else "equal_within_tolerance"
+    res["_seen_a"], res["_seen_b"] = sa.seen, sb.seen
     return res
 
 
@@ -1065,8 +1085,10 @@ def expected_from_args(runtime: float | None, frequency: float | None,
 def compare_outputs(dir_a: Path, dir_b: Path, *, expected: list[tuple[int, float]] | None,
                     expected_cells: int | None = None, abs_tol_depth: float = 0.0, abs_tol_velocity: float = 0.0,
                     neg_depth_tol: float = 0.0, prefix_a: str | None = None, prefix_b: str | None = None,
-                    out_csv: Path | None = None, not_verified_reason: str = "") -> int:
-    """Return 0 (EQUAL), 1 (DIFFERENT) or 2 (NOT_VERIFIED: expected outputs unknown)."""
+                    out_csv: Path | None = None, not_verified_reason: str = "", no_max_depth: bool = False) -> int:
+    """Return 0 (EQUAL), 1 (DIFFERENT) or 2 (NOT_VERIFIED: expected outputs unknown).
+    The max-depth file is required in both directories unless no_max_depth;
+    it is compared whenever either directory has one."""
     tol = {"abs_tol_depth": abs_tol_depth, "abs_tol_velocity": abs_tol_velocity, "neg_depth_tol": neg_depth_tol,
            "expected_cells": expected_cells, "expected_outputs": len(expected) if expected is not None else None}
     xa, xb = index_outputs(dir_a, prefix_a), index_outputs(dir_b, prefix_b)
@@ -1075,6 +1097,19 @@ def compare_outputs(dir_a: Path, dir_b: Path, *, expected: list[tuple[int, float
     exp_times = dict(expected) if expected is not None else {}
     indices = sorted(set(xa["rsl"]) | set(xb["rsl"]) | set(exp_times))
     rsl_rows: list[int] = []
+    # Coordinate-set reference per directory: its first compared RSL file (T0
+    # when present). Every later output and the max-depth file must match it.
+    refs: dict[str, tuple[str, set[bytes]] | None] = {"a": None, "b": None}
+
+    def run_compare(fa_: Path, fb_: Path, label: str, **kw: Any) -> dict:
+        r_ = compare_table_files(fa_, fb_, tol_depth=abs_tol_depth, tol_vel=abs_tol_velocity, neg_tol=neg_depth_tol,
+                                 expected_cells=expected_cells, ref_a=refs["a"], ref_b=refs["b"], **kw)
+        for side in ("a", "b"):
+            seen = r_.pop(f"_seen_{side}")
+            if refs[side] is None and label != "max_depth":
+                refs[side] = (label, seen)
+        return r_
+
     for k in indices:
         fa, fb = xa["rsl"].get(k, []), xb["rsl"].get(k, [])
         row: dict[str, Any] = {"kind": "rsl", "output_index": k, "expected_time_s": exp_times.get(k),
@@ -1090,9 +1125,7 @@ def compare_outputs(dir_a: Path, dir_b: Path, *, expected: list[tuple[int, float
         if reasons or expected is None:
             if not reasons and len(fa) == 1 and len(fb) == 1:
                 # expected outputs unknown: still compare for diagnostics
-                r = compare_table_files(fa[0][0], fb[0][0], kind="rsl", expected_time=None, minutes_a=None, minutes_b=None,
-                                        tol_depth=abs_tol_depth, tol_vel=abs_tol_velocity, neg_tol=neg_depth_tol,
-                                        expected_cells=expected_cells)
+                r = run_compare(fa[0][0], fb[0][0], f"T{k}", kind="rsl", expected_time=None, minutes_a=None, minutes_b=None)
                 r["reasons"] = ["expected simulation time unknown"] + [x for x in r["reasons"] if "header time" not in x]
                 r["status"] = "not_verified"
                 row.update(r)
@@ -1101,9 +1134,8 @@ def compare_outputs(dir_a: Path, dir_b: Path, *, expected: list[tuple[int, float
                 row.update(status="different", reasons=reasons)
             rows.append(row | tol)
             continue
-        r = compare_table_files(fa[0][0], fb[0][0], kind="rsl", expected_time=exp_times[k], minutes_a=fa[0][1],
-                                minutes_b=fb[0][1], tol_depth=abs_tol_depth, tol_vel=abs_tol_velocity,
-                                neg_tol=neg_depth_tol, expected_cells=expected_cells)
+        r = run_compare(fa[0][0], fb[0][0], f"T{k}", kind="rsl", expected_time=exp_times[k], minutes_a=fa[0][1],
+                        minutes_b=fb[0][1])
         row.update(r)
         row["output_index"] = k
         rsl_rows += [r["rows_a"], r["rows_b"]]
@@ -1113,14 +1145,25 @@ def compare_outputs(dir_a: Path, dir_b: Path, *, expected: list[tuple[int, float
     if not indices:
         set_reasons.append("no RSL outputs found")
 
-    # Max-depth files: compared whenever either directory has one.
+    # Max-depth files: compared whenever either directory has one; required
+    # in both unless --no-max-depth. Same cells as the RSL outputs.
     ma, mb = xa["max_depth"], xb["max_depth"]
-    if ma or mb:
+    if not ma and not mb and not no_max_depth:
+        rows.append({"kind": "max_depth", "status": "different",
+                     "reasons": ["max-depth file missing in both directories (give --no-max-depth if "
+                                 "CreateMaxDepthFile is false for these runs)"]} | tol)
+    elif ma or mb:
         row = {"kind": "max_depth", "file_a": ";".join(p.name for p in ma), "file_b": ";".join(p.name for p in mb)}
         if len(ma) == 1 and len(mb) == 1:
-            row.update(compare_table_files(ma[0], mb[0], kind="max_depth", expected_time=None, minutes_a=None,
-                                           minutes_b=None, tol_depth=abs_tol_depth, tol_vel=abs_tol_velocity,
-                                           neg_tol=neg_depth_tol, expected_cells=None))
+            r = run_compare(ma[0], mb[0], "max_depth", kind="max_depth", expected_time=None, minutes_a=None,
+                            minutes_b=None)
+            if len(set(rsl_rows)) == 1:
+                n_rsl = rsl_rows[0]
+                for side in ("a", "b"):
+                    if r[f"rows_{side}"] != n_rsl:
+                        r["reasons"].append(f"{side}: max-depth has {r[f'rows_{side}']} rows, RSL outputs have {n_rsl}")
+                        r["status"] = "different"
+            row.update(r)
         else:
             why = [f"max-depth file missing in {s}" for s, f in (("a", ma), ("b", mb)) if not f]
             why += [f"more than one max-depth file in {s}" for s, f in (("a", ma), ("b", mb)) if len(f) > 1]
@@ -1181,12 +1224,15 @@ def main(argv: list[str] | None = None) -> int:
     c.add_argument("--runtime", type=float, help="SimulationRunTime (s); with --frequency defines the expected outputs")
     c.add_argument("--frequency", type=float, help="OutputFrequency (s)")
     c.add_argument("--expected-outputs", type=int, help="number of outputs T0..T(N-1); needs --frequency for their times")
-    c.add_argument("--expected-cells", type=int, help="require exactly this many data rows in every RSL file")
+    c.add_argument("--expected-cells", type=int, help="require exactly this many data rows in every RSL file and in the max-depth file")
     c.add_argument("--abs-tol", type=float, default=0.0, help="absolute tolerance for depth and velocities (default 0: bitwise-equal values)")
     c.add_argument("--abs-tol-depth", type=float, help="override --abs-tol for depth (also used for max-depth files)")
     c.add_argument("--abs-tol-velocity", type=float, help="override --abs-tol for Vx and Vy")
     c.add_argument("--neg-depth-tol", type=float, default=0.0,
                    help="depths below -tol are invalid (default 0; confirm with the CityCAT developers)")
+    c.add_argument("--no-max-depth", action="store_true",
+                   help="do not require R{r}_C{c}_max_depth.csv (runs with CreateMaxDepthFile false); "
+                        "a max-depth file present in either directory is still compared")
     c.add_argument("--prefix-a", help="select one run in dir A, e.g. R1_C1 (needed if A holds several runs)")
     c.add_argument("--prefix-b", help="select one run in dir B, e.g. R2_C1")
     c.add_argument("--out-csv", type=Path)
@@ -1234,12 +1280,19 @@ def main(argv: list[str] | None = None) -> int:
             ap.error("--expected-cells must be >= 1")
         if why.startswith("error:"):
             ap.error(why[6:].strip())
+        try:
+            same_dir = os.path.samefile(args.dir_a, args.dir_b)
+        except OSError:
+            same_dir = args.dir_a.resolve() == args.dir_b.resolve()
+        if same_dir and (args.prefix_a or None) == (args.prefix_b or None):
+            ap.error("--dir-a and --dir-b are the same directory with the same prefix: a run compared with "
+                     "itself proves nothing (give different --prefix-a/--prefix-b to compare two runs in one directory)")
         return compare_outputs(
             args.dir_a, args.dir_b, expected=expected, expected_cells=args.expected_cells,
             abs_tol_depth=args.abs_tol if args.abs_tol_depth is None else args.abs_tol_depth,
             abs_tol_velocity=args.abs_tol if args.abs_tol_velocity is None else args.abs_tol_velocity,
             neg_depth_tol=args.neg_depth_tol, prefix_a=args.prefix_a, prefix_b=args.prefix_b,
-            out_csv=args.out_csv, not_verified_reason=why)
+            out_csv=args.out_csv, not_verified_reason=why, no_max_depth=args.no_max_depth)
     return 2
 
 

@@ -676,6 +676,8 @@ class TestExistingOutputs(RunnerTestCase):
         self.assertEqual(len(reg["executable_sha256"]), 64)
         self.assertEqual(len(reg["output_fingerprint"]), 64)
         self.assertEqual(reg["output_file_count"], "5")
+        self.assertEqual(len(reg["inputs_sha256"]), 64)
+        self.assertEqual((reg["validation_level"], reg["hydro_qc_status"]), ("full", "pass"))
         before = tree_state(wd / "R1C1_SurfaceMaps")
         self.assertRun(run_runner(m), 0)
         s = summary(sessions(wd)[-1])["R1C1"]
@@ -745,6 +747,59 @@ class TestExistingOutputs(RunnerTestCase):
         self.assertEqual(rep["runs_to_skip_previously_validated"], ["R1C1"])
         self.assertEqual(rep["runs_blocked_existing_unverified_outputs"], ["R2C1"])
         self.assertEqual([r["existing_outputs"]["state"] for r in rep["runs"]], ["previously_validated", "unverified"])
+
+    # -- Round 1.1: registry must match all declared inputs and a full validation
+    def assert_blocked_after_change(self, wd: Path, m: Path, needle: str) -> None:
+        before = tree_state(wd / "R1C1_SurfaceMaps")
+        p = run_runner(m)
+        self.assertRun(p, 1)
+        s = summary(sessions(wd)[-1])["R1C1"]
+        self.assertEqual(s["run_status"], "blocked_existing_unverified_outputs")
+        self.assertEqual(s["execution_status"], "not_launched")
+        self.assertIn(needle, s["message"])
+        self.assertEqual(tree_state(wd / "R1C1_SurfaceMaps"), before)
+
+    def test_r11_changed_dem_blocks_skip(self):
+        wd = make_workdir(self.root, rainfalls=(1,))
+        m = self.one_run(wd)
+        self.assertRun(run_runner(m), 0)
+        dem = wd / "Domain_DEM.asc"
+        dem.write_text(dem.read_text().replace("10.000", "10.500", 1))
+        self.assert_blocked_after_change(wd, m, "combined input SHA-256 differs")
+
+    def test_r11_changed_green_areas_blocks_skip(self):
+        wd = make_workdir(self.root, rainfalls=(1,))
+        m = self.one_run(wd)
+        self.assertRun(run_runner(m), 0)
+        (wd / "GreenAreas.txt").write_text("1\n4 0 0 0 5 5 5 5 0\n")
+        self.assert_blocked_after_change(wd, m, "combined input SHA-256 differs")
+
+    def test_r11_input_hashes_unavailable_never_skip(self):
+        wd = make_workdir(self.root, rainfalls=(1,))
+        self.assertRun(run_runner(self.one_run(wd)), 0)
+        m = self.one_run(wd, hash_inputs=False)
+        p = run_runner(m, "-ValidateOnly")
+        self.assertRun(p, 1)
+        self.assertIn("combined input SHA-256 unavailable (hash_inputs is false", p.stdout)
+        self.assert_blocked_after_change(wd, m, "combined input SHA-256 unavailable")
+        # a run validated without input hashes is recorded with an empty
+        # inputs_sha256 and cannot be skipped later either
+        root2 = self.root / "second"
+        root2.mkdir()
+        wd2 = make_workdir(root2, rainfalls=(1,))
+        m2 = self.one_run(wd2, hash_inputs=False)
+        self.assertRun(run_runner(m2), 0)
+        reg = read_csv(wd2 / "citycat_runner_logs" / "run_registry.csv")
+        self.assertEqual((reg[-1]["run_status"], reg[-1]["inputs_sha256"]), ("completed_validated", ""))
+        self.assert_blocked_after_change(wd2, m2, "combined input SHA-256 unavailable")
+
+    def test_r11_quick_validation_does_not_qualify_for_skip(self):
+        wd = make_workdir(self.root, rainfalls=(1,))
+        self.assertRun(run_runner(self.one_run(wd, rsl_validation_level="quick")), 0)
+        reg = read_csv(wd / "citycat_runner_logs" / "run_registry.csv")[0]
+        self.assertEqual((reg["run_status"], reg["validation_level"], reg["hydro_qc_status"]),
+                         ("completed_validated", "quick", "pass_sampled_rows_only"))
+        self.assert_blocked_after_change(wd, self.one_run(wd), "validated at level 'quick', only full qualifies")
 
     def test_old_registry_schema_rejected_in_preflight(self):
         wd = make_workdir(self.root, rainfalls=(1,))
