@@ -7,9 +7,10 @@ with the DNO, U-RNN and SWE-GNN surrogates.
 | File | Purpose | Runs on |
 |---|---|---|
 | `run_citycat_batch.ps1` | Pre-flight checks, locked sequential execution, process monitoring, output validation | Windows PowerShell 5.1 (BLADES) |
+| `CityCatTableValidator.cs` | Streaming row validator for full validation, compiled by the runner with `Add-Type` (C# 5); **copy it next to the runner** | Windows PowerShell 5.1 / .NET Framework 4.x |
 | `analyse_citycat_performance.py` | Log parsing, timing decomposition, mesh-reuse output comparison | Any Python ≥ 3.9, standard library only |
 | `run_manifest.example.json` | Mesh-reuse equivalence test on the 400-cell box | – |
-| `tests/` | Unit tests, runner integration tests, mock CityCAT, synthetic logs | Linux (executed), Windows (to do) |
+| `tests/` | Unit tests, runner integration tests, mock CityCAT, synthetic logs, `validate_table.ps1` (runs the row validator on given files; also for throughput checks on BLADES) | Linux and BLADES (Windows PowerShell 5.1) |
 
 > **Status: not yet approved for production.** The runner has been executed
 > only on Linux with PowerShell 7.7.1 against a mock executable. It has not run
@@ -95,8 +96,9 @@ before steps 1–4 pass.
 4. **Boulder smoke test (BLD-SMK01).** In
    `C:\ProgramData\Water_Blade_Programs\Pamela\BLD_SMK01_GlobalFriction`, use
    one run, `rainfall_id 1`, `config_id 1`, `mesh_mode create` and
-   `"rsl_validation_level": "quick"` (full validation reads every byte; see
-   limitations). Expect 2 outputs (T0, T1) with 300 s runtime and 300 s
+   `"rsl_validation_level": "full"` (about 10 s per 1.3 GB file at the
+   throughput measured on Linux; check `validation_mb_per_s`). Expect 2
+   outputs (T0, T1) with 300 s runtime and 300 s
    frequency. Compare `peak_working_set_bytes` with the 71.318 GiB observed
    before. Set `log_root` outside the folder if the folder must stay
    pristine.
@@ -122,7 +124,10 @@ the manifest's folder.
 | `output_poll_seconds` | `2` | output-folder polling for first-seen/size-change estimates |
 | `output_layout` | `auto` | `legacy` (`R{r}C{c}_SurfaceMaps/`), `flat` or `auto` |
 | `flat_output_directory` | `.` | where flat-layout RSL files are expected |
-| `rsl_validation_level` | `full` | `full` streams every byte; `quick` checks header, first and last row only (a `quick`-validated run is never skipped later as previously validated) |
+| `rsl_validation_level` | `full` | `full` validates every row (see [Output validation](#output-validation)); `quick` checks header, first and last row only and gives `completed_quick_validated`, never `completed_validated` (and never qualifies for skipping) |
+| `validation.negative_depth_tolerance_m` | `0` | depths below −tolerance fail hydro QC. **Confirm the value with the CityCAT developers** |
+| `validation.cell_centre_tolerance_m` | `0.001` | maximum distance of an output coordinate from its DEM cell centre (CityCAT prints 3 decimals, i.e. ±0.0005 m) |
+| `validation.expected_active_cells` | – | optional independent active-cell count: every output must have exactly this many rows; also per run (`runs[].expected_active_cells`, overrides the global value) |
 | `on_failure` | `stop` | `stop` or `continue` after a run that is not `completed_validated` |
 | `console_mode` | `redirect` | `redirect` captures stdout/stderr; `new_window` behaves like `start /wait` (not captured) |
 | `hash_inputs` | `true` | SHA-256 of all inputs in `session_metadata.json` (mesh-relevant inputs are always hashed when a mesh mode is used); with `false` there is no combined input SHA-256 and existing outputs are always blocked, never skipped |
@@ -154,21 +159,66 @@ four separate status fields:
 |---|---|
 | `execution_status` | `success` (exit code 0), `failed_exit_code`, `timeout_killed`, `interrupted`, `runner_error`, `launch_failed`, `not_launched` |
 | `output_status` | `complete`, `incomplete` (expected file missing), `invalid` (structural error), `none_found`, `not_checked` |
-| `hydro_qc_status` | `pass` (full scan), `pass_sampled_rows_only` (quick), `fail_nonfinite_values`, `not_evaluated` |
+| `hydro_qc_status` | `pass` (full validation of every row), `pass_sampled_rows_only` (quick), `fail_nonfinite_values`, `fail_negative_depth`, `interrupted_quick_only` (Ctrl+C or runner error), `not_evaluated` |
 | `run_status` | combined, below |
 
 `run_status`:
 
 | Value | Meaning |
 |---|---|
-| `completed_validated` | exit 0, every expected output present and valid, no non-finite values |
+| `completed_validated` | exit 0, every expected output and (if requested) the max-depth file present and valid in every row, no non-finite values, no depth below −tolerance (full validation only) |
+| `completed_quick_validated` | as above but `rsl_validation_level = quick`: only header, first and last rows were checked. Not a failure for the exit code, but never reported as validated and never skipped later |
 | `completed_outputs_incomplete` / `_invalid` | exit 0 but outputs missing / structurally wrong |
-| `completed_qc_failed` | exit 0, outputs complete, NaN/Inf found |
+| `completed_qc_failed` | exit 0, outputs complete, NaN/Inf/overflow or depth below −tolerance found |
 | `failed_exit_code`, `timeout_killed`, `interrupted`, `runner_error`, `launch_failed` | as `execution_status` (outputs are still inventoried and validated) |
 | `skipped_previously_validated` | outputs exist and `run_registry.csv` shows them as `completed_validated` with `full` validation and `hydro_qc_status = pass`, the same executable, config, rainfall and combined input SHA-256, and unchanged output files; not a failure |
 | `blocked_existing_unverified_outputs` | any other existing output of this run (RSL or max-depth, either layout); not launched, files left untouched; **counts as a failure** |
 | `blocked_mesh_unavailable`, `blocked_mesh_incompatible`, `blocked_reuse_not_validated` | `-rmesh` refused |
 | `not_run_preflight_failed`, `not_run_stopped_after_failure` | not launched |
+
+### Output validation
+
+`full` validation (the default) streams every RSL file and the max-depth
+file once through compiled C# (`CityCatTableValidator.cs`, loaded with
+`Add-Type`): a 4 MiB read buffer, no per-token PowerShell code, memory
+bounded by one bit per DEM cell (Boulder ≈ 88 M cells ≈ 11 MB, plus a copy
+for the reference output), never by the number of rows. Per file it checks:
+
+| Check | Failure | Effect |
+|---|---|---|
+| header `XCen YCen Depth Vx Vy T_<s>_sec`, time = expected, file-name minutes | wrong header or time | output invalid |
+| every data row: exactly 5 whitespace-separated fields (RSL) or 3 comma-separated fields (max-depth); every field a plain decimal number (invariant culture: `[+-]digits[.digits][e±digits]`) | wrong field count, `abc`, `1_0`, `0x1`, `0,1`, … | output invalid (`malformed_rows`) |
+| non-finite values, case-insensitive: `nan`, `inf`, `infinity`, `1.#IND`, `1.#QNAN`, `1.#INF`, `-nan(ind)`, `∞` (also `1.#SNAN`, `snan`, `qnan`, `nan(…)`), and overflow (`1e400`) | any | hydro QC `fail_nonfinite_values` |
+| depth ≥ −`validation.negative_depth_tolerance_m` (default 0; **to be confirmed with the CityCAT developers**) | any | hydro QC `fail_negative_depth` |
+| coordinates inside the DEM extent and within `validation.cell_centre_tolerance_m` of a DEM cell centre (`xll + (i + 0.5)·cellsize`) | any | output invalid |
+| coordinates unique within the file (cell bit array) | any | output invalid |
+| ordered coordinate stream (DEM cell index per row, SHA-256) equal to that of T0 (or the first output present) | any | output invalid |
+| same row count as T0, and `expected_active_cells` if set | any | output invalid |
+| max-depth file (if `CreateMaxDepthFile` is True): present, valid rows, same row count and the **same cell set** as T0 | missing, malformed or inconsistent | output set invalid (`max_depth_status`) |
+| duplicate output index (two files for one `T<k>`) or an index beyond the run time | any | output set invalid |
+
+Each problem class is reported with its count and the first offending line
+(`rsl_validation.csv`: `malformed_rows`, `nonfinite_rows`,
+`negative_depth_rows`, `outside_extent_rows`, `off_grid_rows`,
+`duplicate_coordinate_rows`, `first_problem_line`, `coordinate_sha256`,
+`coordinates_match_reference`, `active_cells_ok`, `validation_s`). The
+max-depth result is in `run_metadata.json` (`max_depth_check`) and
+`max_depth_status`. `qc_duration_s` (all validation) is separate from the
+CityCAT runtime, and `validation_mb_per_s` gives the measured throughput.
+Full validation needs the DEM header; without it pre-flight fails.
+
+`quick` checks the header, file-name minutes and the first and last data
+row only. It can never give `hydro_qc_status = pass`; the run becomes
+`completed_quick_validated`. After Ctrl+C or a runner error only the quick
+checks run, labelled `validation_level = hydro_qc_status =
+interrupted_quick_only`, and the run status stays `interrupted` /
+`runner_error`.
+
+Measured throughput (Linux, pwsh 7.7.1, synthetic 205 MB RSL, 5.25 M rows):
+about 150 MB/s, peak working set unchanged from the PowerShell baseline.
+Boulder (39 × 1.3 GB) would take about 6 minutes at that rate. Windows
+PowerShell 5.1 / .NET Framework has not been measured: run
+`tests\validate_table.ps1` on BLADES (see the file header) to measure it.
 
 ## Outputs
 
@@ -474,14 +524,15 @@ legacy batch files kept only the last run's log, because CityCAT overwrites
 
 ## Testing
 
-Executed on 2026-12-19 (Round 1 corrections re-run on 2026-12-22, Round 1.1 and 1.2 on 2026-12-26), Ubuntu, conda `catchgeo` (Python 3.12.16), pwsh 7.7.1 (snap):
+Executed on 2026-12-19 (Round 1 corrections re-run on 2026-12-22, Round 1.1, 1.2 and 2 on 2026-12-26), Ubuntu, conda `catchgeo` (Python 3.12.16), pwsh 7.7.1 (snap):
 
 | Test | Where | Result |
 |---|---|---|
 | `test_analyse_citycat_performance.py` (54 tests: phases, midnight rollover with full and time-only dates, incomplete runs, missing entries, invalid timestamps, non-monotonic and duplicate entries, 60/90 s frequencies, stale and mismatched logs, unrecognised events, write/solver estimates, schema, session reconciliation; Round 1: output comparison incl. header-only, NaN/negative depth, truncated, duplicate/unexpected indices, malformed rows, overflow, Windows non-finite tokens, max-depth, tolerances, 400-cell case; timing QC incl. exclusion of other-run entries, stale/non-monotonic/UTC-offset/missing log, negative estimates, provenance; Round 1.1: max-depth row count vs RSL and `--expected-cells`, max-depth missing in both and `--no-max-depth`, coordinate set vs T0 for RSL and max-depth, same-directory refusal) | Linux | 54/54 pass |
-| `test_run_citycat_batch.py` (48 tests, mock CityCAT: create/reuse, variable frequency, flat/legacy, quick/full, validate-only, backup, exit codes, missing/empty/invalid/NaN outputs, crash, timeout, launch failure, duplicate IDs, missing inputs, executable hash, no-overwrite, stale log, mesh reuse gating and incompatibility, explicit mesh files, concurrent runner, SIGINT, SIGKILL and stale-lock recovery, CSV schema; Round 1: existing unverified/previously validated outputs, changed outputs or config after validation, failed-run leftovers, pre-existing max-depth file, `-ValidateOnly` skip/block report, old registry schema, overhead columns; Round 1.1: changed DEM, changed green areas, input hashes unavailable, quick validation then full) | Linux, **pwsh 7.7.1** | 48/48 pass |
+| `test_run_citycat_batch.py` (63 tests, mock CityCAT: create/reuse, variable frequency, flat/legacy, quick/full, validate-only, backup, exit codes, missing/empty/invalid/NaN outputs, crash, timeout, launch failure, duplicate IDs, missing inputs, executable hash, no-overwrite, stale log, mesh reuse gating and incompatibility, explicit mesh files, concurrent runner, SIGINT, SIGKILL and stale-lock recovery, CSV schema; Round 1: existing unverified/previously validated outputs, changed outputs or config after validation, failed-run leftovers, pre-existing max-depth file, `-ValidateOnly` skip/block report, old registry schema, overhead columns; Round 1.1: changed DEM, changed green areas, input hashes unavailable, quick validation then full; Round 2 EX-CR01: compiled row validator (15 non-finite/overflow tokens, 8 malformed-row kinds, negative depth vs tolerance, off-grid, outside extent, duplicates, reordered rows, max-depth cell set, ≥ 200 MB file with memory bound and throughput), full validation through the runner (interior malformed rows, interior non-finite and overflow, negative depth beyond/within tolerance, off-grid/outside/duplicate/reordered coordinates, max-depth missing/malformed/inconsistent, expected_active_cells, duplicate and unexpected indices, DEM required, interrupted run quick only)) | Linux, **pwsh 7.7.1** | 63/63 pass |
 | `compare-outputs` and `log` on real CityCAT outputs of the 400-cell infiltration box (`03_experiments/CityCAT_Box_exp/citycat_infiltration_test`, 7200 s / 60 s, 121 outputs; read only) | Linux | R1C1 vs a byte copy EQUAL (121 × 400 + max-depth, max-depth cells = T0 cells); same directory refused (exit 2); C1 vs C2 DIFFERENT; `--expected-cells 399` DIFFERENT; log `timing_qc_status = ok` |
 | PSScriptAnalyzer 1.25.0 `PSUseCompatibleSyntax` (5.1), `PSUseCompatibleCommands` / `PSUseCompatibleTypes` (profile `win-48_x64_10.0.17763.0_5.1…framework`) | Linux, static | no findings (the rules were confirmed to flag `??`, `-AsHashtable` and `Path.GetRelativePath`) |
+| `CityCatTableValidator.cs` compiled with Roslyn under C# 5 language rules (the C# version of Windows PowerShell 5.1 `Add-Type`) | Linux, static | 0 diagnostics (control with C# 6 features rejected) |
 | `-ValidateOnly` with the example manifest on a copy of `EXP_RAIN_QC_01_NewBuild` (real new-build exe, SHA-256 matched) | Linux | pre-flight passed, 3 × 4 expected outputs |
 | `-ValidateOnly` on `BLD_SMK01_GlobalFriction` (1.1 GB DEM hashed; SHA-256 matches `SHA256SUMS.txt`) | Linux | pre-flight passed, 2 expected outputs, folder unchanged |
 
@@ -497,7 +548,10 @@ CityCAT, run by the reviewer):** 102 tests, 2 failures, 1 error, 2 skipped.
 * The error was `test_r11_same_directory_rejected`: creating a symlink needs
   a privilege on Windows (WinError 1314). Round 1.2 leaves out only the
   symlink case when it cannot be created.
-* **A re-run on BLADES after the Round 1.2 fix is pending.**
+* **Re-run at `4cd36e7` (2026-12-26, BLADES CEG-B10, Windows Server 2019,
+  PowerShell 5.1.17763): 102 tests run, OK, 2 skipped** (the two POSIX-signal
+  tests, which do not apply on Windows). Round 2 code has not yet been run on
+  BLADES.
 
 **Not tested:** real CityCAT on Windows. Windows-only paths (CIM queries,
 `GetProcessMemoryInfo`, CPU times after exit) have only been exercised with
@@ -526,8 +580,10 @@ $env:CITYCAT_TEST_PWSH="powershell.exe"; python -m unittest discover -s CityCAT\
   `ExitCode`.
 * **Monotonic stopwatch for runtime.** Wall-clock timestamps are recorded
   separately, in local time and UTC.
-* **Streaming RSL validation** in 4 MiB chunks: line counts, NaN/Inf
-  detection, tail read by seek. Memory stays bounded for 1 GB+ files.
+* **Streaming row validation in compiled C#** (`Add-Type`, C# 5 so that
+  Windows PowerShell 5.1 can compile it): every row parsed once, 4 MiB
+  buffer, one bit per DEM cell for duplicates. PowerShell loops over tokens
+  would be orders of magnitude slower at Boulder scale.
 * **Separate statuses** for execution, outputs and hydrodynamic QC. A zero
   exit code alone never counts as success.
 * **Conservative mesh logic**: observed files plus fingerprint plus a
@@ -550,13 +606,13 @@ $env:CITYCAT_TEST_PWSH="powershell.exe"; python -m unittest discover -s CityCAT\
   `BuildingsAlgorithm`. Whether other config elements (e.g. `PermeableAreas`)
   affect the mesh is not established; add them to
   `compatibility_config_elements` to be strict.
-* `full` validation reads every RSL byte in PowerShell. For Boulder
-  (≈30 M rows, ≈1.3 GB per file, 39 files) expect minutes; `quick` checks only
-  header, first and last row and cannot detect NaN in interior rows.
-* The **runner's** RSL validation checks field counts on the first and last
-  data rows only; interior malformed rows are caught only through row-count
-  differences between timesteps or non-finite tokens. The **comparator**
-  checks every row.
+* Full-validation throughput under Windows PowerShell 5.1 / .NET Framework
+  is not measured (150 MB/s on Linux, pwsh 7.7.1). `quick` checks only the
+  header, first and last row and cannot detect problems in interior rows.
+* The C# 5 compatibility of `CityCatTableValidator.cs` was checked
+  statically (Roslyn with C# 5 language rules, positive control rejected);
+  compilation by Windows PowerShell 5.1's `Add-Type` is still to be
+  confirmed on BLADES.
 * `compare-outputs` is pure Python and reads both directories row by row,
   which is fast for the 400-cell box (121 outputs in 0.2 s) but would take
   hours for Boulder and needs about 3 GB per file per side for the

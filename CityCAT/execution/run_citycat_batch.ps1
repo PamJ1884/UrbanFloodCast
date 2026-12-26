@@ -87,7 +87,8 @@ $script:SummaryColumns = @(
     'min_system_free_ram_bytes', 'n_resource_samples', 'n_failed_samples', 'monitor_interval_s',
     'simulation_runtime_s', 'output_frequency_s', 'expected_outputs', 'found_outputs', 'valid_outputs',
     'missing_output_indices', 'invalid_output_indices', 'nonfinite_output_indices',
-    'output_layout', 'output_directory', 'total_output_bytes', 'rsl_data_rows', 'validation_level',
+    'negative_depth_output_indices', 'max_depth_status',
+    'output_layout', 'output_directory', 'total_output_bytes', 'rsl_data_rows', 'validation_level', 'validation_mb_per_s',
     'citycat_log_status', 'mesh_status', 'workdir_changes', 'message'
 )
 $script:ResourceColumns = @(
@@ -104,7 +105,9 @@ $script:ValidationColumns = @(
     'session_id', 'run_id', 'output_index', 'expected_time_s', 'file_name', 'present',
     'size_bytes', 'header_ok', 'header_time_s', 'time_ok', 'name_minutes_ok',
     'first_row_ok', 'last_row_ok', 'data_rows', 'rows_consistent', 'nonfinite_found',
-    'validation_level', 'valid', 'errors'
+    'malformed_rows', 'nonfinite_rows', 'negative_depth_rows', 'outside_extent_rows', 'off_grid_rows',
+    'duplicate_coordinate_rows', 'first_problem_line', 'coordinate_sha256', 'coordinates_match_reference',
+    'active_cells_ok', 'validation_s', 'validation_level', 'valid', 'errors'
 )
 $script:ObservationColumns = @(
     'session_id', 'run_id', 'file_name', 'first_seen_utc', 'first_seen_elapsed_s',
@@ -464,7 +467,10 @@ function Get-RslFiles {
     foreach ($f in [System.IO.Directory]::GetFiles($Directory, ('R{0}_C{1}_T*.rsl' -f $R, $C))) {
         $name = [System.IO.Path]::GetFileName($f)
         $m = [regex]::Match($name, $rx)
-        if ($m.Success) { $map[[int]$m.Groups[1].Value] = [pscustomobject]@{ path = $f; name = $name; minutes_label = $m.Groups[2].Value } }
+        if (-not $m.Success) { continue }
+        $k = [int]$m.Groups[1].Value
+        if ($map.ContainsKey($k)) { $map[$k].duplicates += $name; continue }
+        $map[$k] = [pscustomobject]@{ path = $f; name = $name; minutes_label = $m.Groups[2].Value; duplicates = @() }
     }
     return $map
 }
@@ -509,37 +515,75 @@ function Get-FileTailLine {
     return $text.Trim()
 }
 
-function Measure-TextFile {
-    <# Streams the file in 4 MiB chunks: counts lines and detects nan/inf
-       tokens without loading the file into memory. #>
-    param([System.IO.FileStream]$Stream)
-    [void]$Stream.Seek(0, [System.IO.SeekOrigin]::Begin)
-    $buf = New-Object byte[] 4194304
-    $newlines = [int64]0
-    $nonfinite = $false
-    $carry = ''
-    $last = [byte]10
-    while (($n = $Stream.Read($buf, 0, $buf.Length)) -gt 0) {
-        $s = [System.Text.Encoding]::ASCII.GetString($buf, 0, $n)
-        $newlines += $s.Length - $s.Replace("`n", '').Length
-        if (-not $nonfinite) {
-            $t = $carry + $s
-            if ($t.IndexOf('nan', [System.StringComparison]::OrdinalIgnoreCase) -ge 0 -or
-                $t.IndexOf('inf', [System.StringComparison]::OrdinalIgnoreCase) -ge 0) { $nonfinite = $true }
-            if ($s.Length -ge 2) { $carry = $s.Substring($s.Length - 2) } else { $carry = $s }
-        }
-        $last = $buf[$n - 1]
+$script:ValidatorLoaded = $null
+$script:ValidatorLoadError = ''
+function Initialize-TableValidator {
+    <# Compiles CityCatTableValidator.cs (C# 5, .NET Framework 4.x) once per
+       session. Full validation parses every row in compiled code: no
+       per-token PowerShell loops. #>
+    if ($null -ne $script:ValidatorLoaded) { return $script:ValidatorLoaded }
+    if ('CityCatRunner.TableValidator' -as [type]) { $script:ValidatorLoaded = $true; return $true }
+    $src = [System.IO.Path]::Combine($PSScriptRoot, 'CityCatTableValidator.cs')
+    try {
+        if (-not (Test-Path -LiteralPath $src -PathType Leaf)) { throw "not found: $src" }
+        Add-Type -TypeDefinition ([System.IO.File]::ReadAllText($src)) -Language CSharp -ErrorAction Stop
+        $script:ValidatorLoaded = $true
+    } catch {
+        $script:ValidatorLoadError = $_.Exception.Message
+        $script:ValidatorLoaded = $false
     }
-    $lines = $newlines
-    if ($Stream.Length -gt 0 -and $last -ne 10) { $lines += 1 }
-    return @{ lines = $lines; nonfinite = $nonfinite }
+    return $script:ValidatorLoaded
+}
+
+function New-GridSpec {
+    <# DEM grid for coordinate checks: lower-left corner from xllcorner, or
+       xllcenter minus half a cell. #>
+    param($DemHeader, [double]$CentreTolerance)
+    if ($null -eq $DemHeader) { return $null }
+    $cs = [double]$DemHeader['cellsize']
+    $g = New-Object CityCatRunner.GridSpec
+    $g.NCols = [int]$DemHeader['ncols']; $g.NRows = [int]$DemHeader['nrows']; $g.CellSize = $cs
+    if ($DemHeader.ContainsKey('xllcorner') -and $null -ne $DemHeader['xllcorner']) { $g.XllCorner = [double]$DemHeader['xllcorner'] }
+    elseif ($DemHeader.ContainsKey('xllcenter') -and $null -ne $DemHeader['xllcenter']) { $g.XllCorner = [double]$DemHeader['xllcenter'] - $cs / 2 }
+    else { return $null }
+    if ($DemHeader.ContainsKey('yllcorner') -and $null -ne $DemHeader['yllcorner']) { $g.YllCorner = [double]$DemHeader['yllcorner'] }
+    elseif ($DemHeader.ContainsKey('yllcenter') -and $null -ne $DemHeader['yllcenter']) { $g.YllCorner = [double]$DemHeader['yllcenter'] - $cs / 2 }
+    else { return $null }
+    $g.CentreTolerance = $CentreTolerance
+    return $g
+}
+
+function Add-TableCheckResult {
+    <# Copies a CityCatRunner.TableCheck into a validation result and adds
+       one error per problem class with the first offending line. #>
+    param($R, $C, [string]$What)
+    $R.data_rows = $C.DataRows
+    $R.malformed_rows = $C.MalformedRows; $R.nonfinite_rows = $C.NonfiniteRows; $R.negative_depth_rows = $C.NegativeDepthRows
+    $R.outside_extent_rows = $C.OutsideExtentRows; $R.off_grid_rows = $C.OffGridRows; $R.duplicate_coordinate_rows = $C.DuplicateRows
+    $R.first_problem_line = $(if ($C.FirstProblemLine -gt 0) { $C.FirstProblemLine } else { $null })
+    $R.coordinate_sha256 = $C.CoordinateSha256; $R.validation_s = $C.Seconds; $R.bytes_read = $C.Bytes
+    if ($C.Error) { $R.errors += "read error: $($C.Error)"; $R.rows_ok = $false; return }
+    if ($C.MalformedRows -gt 0) { $R.errors += ("{0}: {1} malformed row(s), first at line {2}: '{3}'" -f $What, $C.MalformedRows, $C.FirstMalformedLine, $C.FirstMalformedText) }
+    if ($C.OutsideExtentRows -gt 0) { $R.errors += ('{0}: {1} row(s) outside the DEM extent, first at line {2}' -f $What, $C.OutsideExtentRows, $C.FirstOutsideExtentLine) }
+    if ($C.OffGridRows -gt 0) { $R.errors += ('{0}: {1} row(s) not on a DEM cell centre, first at line {2}' -f $What, $C.OffGridRows, $C.FirstOffGridLine) }
+    if ($C.DuplicateRows -gt 0) { $R.errors += ('{0}: {1} duplicate coordinate row(s), first at line {2}' -f $What, $C.DuplicateRows, $C.FirstDuplicateLine) }
+    if ($C.NonfiniteRows -gt 0) { $R.nonfinite_found = $true; $R.errors += ('{0}: {1} row(s) with non-finite values (NaN, Inf or overflow), first at line {2}' -f $What, $C.NonfiniteRows, $C.FirstNonfiniteLine) }
+    if ($C.NegativeDepthRows -gt 0) { $R.negative_depth_found = $true; $R.errors += ('{0}: {1} row(s) with depth below -tolerance, first at line {2}' -f $What, $C.NegativeDepthRows, $C.FirstNegativeDepthLine) }
+    if ($C.DataRows -lt 1) { $R.errors += "${What}: no data rows" }
+    $R.rows_ok = ($C.MalformedRows -eq 0 -and $C.OutsideExtentRows -eq 0 -and $C.OffGridRows -eq 0 -and $C.DuplicateRows -eq 0 -and $C.DataRows -ge 1)
 }
 
 function Test-RslFile {
-    param([string]$Path, [double]$ExpectedTimeS, [string]$MinutesLabel, [string]$Level)
+    <# quick: header, file-name minutes, first and last data row.
+       full: additionally every data row through the compiled validator
+       ($Full = @{ grid; bits; neg_tol }). #>
+    param([string]$Path, [double]$ExpectedTimeS, [string]$MinutesLabel, [string]$Level, $Full = $null)
     $r = [ordered]@{ size_bytes = $null; header_ok = $false; header_time_s = $null; time_ok = $false
         name_minutes_ok = $null; first_row_ok = $false; last_row_ok = $false; data_rows = $null
-        nonfinite_found = $false; errors = @() }
+        nonfinite_found = $false; negative_depth_found = $false; rows_ok = $null
+        malformed_rows = $null; nonfinite_rows = $null; negative_depth_rows = $null; outside_extent_rows = $null
+        off_grid_rows = $null; duplicate_coordinate_rows = $null; first_problem_line = $null; coordinate_sha256 = $null
+        validation_s = $null; bytes_read = $null; check = $null; errors = @() }
     $fs = $null
     try {
         $fs = [System.IO.File]::Open($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
@@ -569,14 +613,15 @@ function Test-RslFile {
         $r.last_row_ok = $lr.ok
         if (-not $lr.ok) { $r.errors += 'last data row malformed (truncated file?)' }
         $r.nonfinite_found = ($fr.nonfinite -or $lr.nonfinite)
+        $fs.Dispose(); $fs = $null
         if ($Level -eq 'full') {
-            $meas = Measure-TextFile $fs
-            $r.data_rows = $meas.lines - 1
-            if ($meas.nonfinite) { $r.nonfinite_found = $true }
-            if ($r.data_rows -lt 1) { $r.errors += 'no data rows' }
+            $c = [CityCatRunner.TableValidator]::Validate($Path, $false, $Full.grid, [double]$Full.neg_tol, $Full.bits)
+            $r.check = $c
+            Add-TableCheckResult $r $c 'rows'
         }
     } catch {
         $r.errors += "read error: $($_.Exception.Message)"
+        $r.rows_ok = $false
     } finally {
         if ($fs) { $fs.Dispose() }
     }
@@ -584,8 +629,13 @@ function Test-RslFile {
 }
 
 function Test-MaxDepthFile {
-    param([string]$Path, [string]$Level)
-    $r = [ordered]@{ present = $false; header_ok = $false; data_rows = $null; nonfinite_found = $false; errors = @() }
+    <# Header and first row (quick); every row through the compiled
+       validator (full, $Full = @{ grid; bits; neg_tol }). #>
+    param([string]$Path, [string]$Level, $Full = $null)
+    $r = [ordered]@{ present = $false; header_ok = $false; data_rows = $null; nonfinite_found = $false; negative_depth_found = $false
+        rows_ok = $null; malformed_rows = $null; nonfinite_rows = $null; negative_depth_rows = $null; outside_extent_rows = $null
+        off_grid_rows = $null; duplicate_coordinate_rows = $null; first_problem_line = $null; coordinate_sha256 = $null
+        validation_s = $null; bytes_read = $null; check = $null; errors = @() }
     if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $r }
     $r.present = $true
     $fs = [System.IO.File]::Open($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
@@ -596,12 +646,12 @@ function Test-MaxDepthFile {
         if (-not $r.header_ok) { $r.errors += "unexpected max-depth header '$h'" }
         $fr = Test-RowText $first 3 ','
         if (-not $fr.ok) { $r.errors += 'max-depth first row missing or malformed' }
-        if ($Level -eq 'full') {
-            $meas = Measure-TextFile $fs
-            $r.data_rows = $meas.lines - 1
-            $r.nonfinite_found = $meas.nonfinite
-        }
     } finally { $fs.Dispose() }
+    if ($Level -eq 'full') {
+        $c = [CityCatRunner.TableValidator]::Validate($Path, $true, $Full.grid, [double]$Full.neg_tol, $Full.bits)
+        $r.check = $c
+        Add-TableCheckResult $r $c 'max-depth'
+    }
     return $r
 }
 
@@ -832,10 +882,14 @@ function Get-RunSpecs {
         if ($mode -notin @('create', 'reuse', 'none')) { $errors += "run '$runId': mesh_mode must be create, reuse or none" }
         if ($ids.ContainsKey($runId)) { $errors += "duplicate run_id '$runId'" } else { $ids[$runId] = $true }
         $pk = "$ri/$ci"
+        $eac = Get-Prop $r 'expected_active_cells' (Get-Prop (Get-Prop $M 'validation') 'expected_active_cells')
+        $eacI = [int64]0
+        if ($null -ne $eac -and (-not [int64]::TryParse([string]$eac, [ref]$eacI) -or $eacI -lt 1)) { $errors += "run '$runId': expected_active_cells must be a positive integer" }
         if ($pairs.ContainsKey($pk)) { $errors += "rainfall_id $ri with config_id $ci appears more than once (runs would share one output set)" } else { $pairs[$pk] = $true }
         [void]$specs.Add([pscustomobject]@{
             run_id = $runId; rainfall_id = $ri; config_id = $ci; mesh_mode = $mode
             max_runtime_s = Get-Prop $r 'max_runtime_seconds' (Get-Prop $M 'max_runtime_seconds')
+            expected_active_cells = Get-Prop $r 'expected_active_cells' (Get-Prop (Get-Prop $M 'validation') 'expected_active_cells')
             notes = [string](Get-Prop $r 'notes' '')
         })
     }
@@ -990,8 +1044,13 @@ function Get-ExistingOutputState {
 function Invoke-OutputValidation {
     <# PreLaunch: output files present immediately before launch, keyed by
        full path (size, last-write ticks). A file whose entry is unchanged
-       after the run is pre-existing, not produced by this run. #>
-    param($Ctx, $Run, $Row, $Plan, $PreLaunch = @{})
+       after the run is pre-existing, not produced by this run.
+       Level: 'full', 'quick' or 'interrupted_quick_only' (Ctrl+C or runner
+       error: never reported as validated). #>
+    param($Ctx, $Run, $Row, $Plan, $PreLaunch = @{}, [string]$Level = '')
+    if (-not $Level) { $Level = $Ctx.ValidationLevel }
+    $full = ($Level -eq 'full')
+    $Row.validation_level = $Level
     $dirs = Get-OutputDirectories $Ctx $Run.rainfall_id $Run.config_id
     $legacyMap = Get-RslFiles $dirs.legacy $Run.rainfall_id $Run.config_id
     $flatMap = Get-RslFiles $dirs.flat $Run.rainfall_id $Run.config_id
@@ -1031,18 +1090,56 @@ function Invoke-OutputValidation {
     }
     $Row.total_output_bytes = $totalBytes
 
-    $missing = @(); $invalid = @(); $nonfinite = @(); $valid = 0
+    # Full validation: one cell bit array per run (one bit per DEM cell) for
+    # duplicate detection, plus a copy of the reference output's cells.
+    $fullCtx = $null
+    if ($full) {
+        $grid = New-GridSpec $Ctx.DemHeader $Ctx.CentreTolerance
+        $bits = $null
+        if ($grid) { $bits = $grid.NewBitArray() }
+        $fullCtx = @{ grid = $grid; bits = $bits; neg_tol = $Ctx.NegativeDepthTolerance }
+    }
+    $expectedCells = $Plan.expected_active_cells
+    $refLabel = $null; $refHash = $null; $refBits = $null
+    $bytesRead = [int64]0; $secondsRead = 0.0
+
+    $missing = @(); $invalid = @(); $nonfinite = @(); $negative = @(); $valid = 0
     $results = @()
     $preUnchanged = @{}
+    $structBad = @{}
     foreach ($e in $Plan.expected) {
         $v = [ordered]@{ session_id = $Ctx.SessionId; run_id = $Run.run_id; output_index = $e.index; expected_time_s = $e.time_s
-            file_name = ''; present = $false; validation_level = $Ctx.ValidationLevel; valid = $false; errors = '' }
+            file_name = ''; present = $false; validation_level = $Level; valid = $false; errors = '' }
         if ($map.ContainsKey($e.index)) {
             $f = $map[$e.index]
-            $t = Test-RslFile $f.path $e.time_s $f.minutes_label $Ctx.ValidationLevel
+            $t = Test-RslFile $f.path $e.time_s $f.minutes_label $Level $fullCtx
             $v.file_name = $f.name; $v.present = $true
-            foreach ($k in @('size_bytes', 'header_ok', 'header_time_s', 'time_ok', 'name_minutes_ok', 'first_row_ok', 'last_row_ok', 'data_rows', 'nonfinite_found')) { $v[$k] = $t[$k] }
-            $v.errors = ($t.errors -join '; ')
+            foreach ($k in @('size_bytes', 'header_ok', 'header_time_s', 'time_ok', 'name_minutes_ok', 'first_row_ok', 'last_row_ok', 'data_rows', 'nonfinite_found',
+                    'malformed_rows', 'nonfinite_rows', 'negative_depth_rows', 'outside_extent_rows', 'off_grid_rows', 'duplicate_coordinate_rows',
+                    'first_problem_line', 'coordinate_sha256', 'validation_s')) { $v[$k] = $t[$k] }
+            $errs = @($t.errors)
+            if ($null -ne $t.bytes_read) { $bytesRead += $t.bytes_read; $secondsRead += [double]$t.validation_s }
+            if ($f.duplicates.Count -gt 0) { $errs += "duplicate output index: also $($f.duplicates -join ', ')"; $structBad[$e.index] = $true }
+            if ($full) {
+                if ($t.rows_ok -ne $true) { $structBad[$e.index] = $true }
+                # Coordinate consistency: same ordered cell stream as the reference output (T0 when present).
+                if ($null -ne $t.check -and -not $t.check.Error) {
+                    if ($null -eq $refHash) {
+                        $refHash = $t.coordinate_sha256; $refLabel = 'T' + $e.index
+                        if ($fullCtx.bits) { $refBits = $fullCtx.bits.Clone() }
+                        $v.coordinates_match_reference = $true
+                    } else {
+                        $v.coordinates_match_reference = ($t.coordinate_sha256 -eq $refHash)
+                        if (-not $v.coordinates_match_reference) { $errs += "coordinate stream (cells and their order) differs from $refLabel"; $structBad[$e.index] = $true }
+                    }
+                }
+                if ($null -ne $expectedCells -and $null -ne $t.data_rows) {
+                    $v.active_cells_ok = ([int64]$t.data_rows -eq [int64]$expectedCells)
+                    if (-not $v.active_cells_ok) { $errs += "data rows $($t.data_rows) differ from expected_active_cells $expectedCells"; $structBad[$e.index] = $true }
+                }
+                if ($t.negative_depth_found) { $negative += $e.index }
+            }
+            $v.errors = ($errs -join '; ')
             if ($PreLaunch.ContainsKey($f.path)) {
                 $pre = $PreLaunch[$f.path]; $fi = New-Object System.IO.FileInfo($f.path)
                 if ($pre.size -eq $fi.Length -and $pre.mtime_ticks -eq $fi.LastWriteTimeUtc.Ticks) {
@@ -1071,41 +1168,83 @@ function Invoke-OutputValidation {
         }
         $v.rows_consistent = $consistent
         $structOk = $v.header_ok -and $v.time_ok -and $v.first_row_ok -and $v.last_row_ok -and ($v.name_minutes_ok -ne $false) -and ($consistent -ne $false)
-        if ($Ctx.ValidationLevel -eq 'full' -and ($null -eq $v['data_rows'] -or [int64]$v['data_rows'] -lt 1)) { $structOk = $false }
+        if ($full -and ($null -eq $v['data_rows'] -or [int64]$v['data_rows'] -lt 1)) { $structOk = $false }
+        if ($structBad.ContainsKey($v.output_index)) { $structOk = $false }
         if ($preUnchanged.ContainsKey($v.output_index)) { $structOk = $false }
         $v.valid = [bool]$structOk
         if ($structOk) { $valid++ } else { $invalid += $v.output_index }
     }
     foreach ($v in $results) { Add-CsvRow $Ctx.ValidationCsv $script:ValidationColumns $v }
-    $extra = @($map.Keys | Where-Object { $_ -gt ($Plan.expected.Count - 1) })
-    if ($extra.Count -gt 0) { $notes += "unexpected extra output indices: $($extra -join ',')" }
+    # Unexpected output indices (beyond the configured run time) make the output set invalid.
+    $extra = @($map.Keys | Where-Object { $_ -gt ($Plan.expected.Count - 1) } | Sort-Object)
+    if ($extra.Count -gt 0) { $notes += "unexpected output indices: $($extra -join ',')" }
+    $dupIdx = @($map.Keys | Where-Object { $map[$_].duplicates.Count -gt 0 } | Sort-Object)
+    if ($dupIdx.Count -gt 0) { $notes += "duplicate output indices: $($dupIdx -join ',')" }
 
     $Row.expected_outputs = $Plan.expected.Count
     $Row.found_outputs = $map.Count
     $Row.valid_outputs = $valid
     $Row.missing_output_indices = ($missing -join ';')
+    if ($rows.Count -eq 1) { $Row.rsl_data_rows = $rows[0] } elseif ($rows.Count -gt 1) { $Row.rsl_data_rows = 'inconsistent' }
+
+    # Max-depth file: required when CreateMaxDepthFile is True; missing,
+    # malformed or inconsistent makes the output set invalid.
+    $md = $null
+    $mdBad = $false
+    if ($Plan.create_max_depth) {
+        if ($outDir) {
+            $md = Test-MaxDepthFile ([System.IO.Path]::Combine($outDir, ('R{0}_C{1}_max_depth.csv' -f $Run.rainfall_id, $Run.config_id))) $Level $fullCtx
+        } else {
+            $md = @{ present = $false; errors = @(); nonfinite_found = $false; negative_depth_found = $false }
+        }
+        if (-not $md.present) { $md.errors += 'max-depth file missing'; $mdBad = $true }
+        else {
+            if (-not $md.header_ok) { $mdBad = $true }
+            if ($null -ne $md.bytes_read) { $bytesRead += $md.bytes_read; $secondsRead += [double]$md.validation_s }
+            if ($full) {
+                if ($md.rows_ok -ne $true) { $mdBad = $true }
+                if ($null -ne $md.data_rows -and $null -ne $refRows -and [int64]$md.data_rows -ne $refRows) { $md.errors += "max-depth rows $($md.data_rows) differ from RSL rows $refRows"; $mdBad = $true }
+                if ($null -ne $md.data_rows -and $null -ne $expectedCells -and [int64]$md.data_rows -ne [int64]$expectedCells) { $md.errors += "max-depth rows $($md.data_rows) differ from expected_active_cells $expectedCells"; $mdBad = $true }
+                if ($null -ne $refBits -and $null -ne $fullCtx.bits -and $md.rows_ok) {
+                    if (-not [CityCatRunner.TableValidator]::SameCells($fullCtx.bits, $refBits)) {
+                        $extraCells = [CityCatRunner.TableValidator]::CellsNotIn($fullCtx.bits, $refBits)
+                        $lackCells = [CityCatRunner.TableValidator]::CellsNotIn($refBits, $fullCtx.bits)
+                        $md.errors += "max-depth cell set differs from $refLabel ($extraCells cell(s) not in $refLabel, $lackCells cell(s) of $refLabel missing)"
+                        $mdBad = $true
+                    }
+                } elseif ($null -ne $refHash -and $null -eq $fullCtx.grid -and $md.coordinate_sha256 -ne $refHash) {
+                    $md.errors += "max-depth coordinate stream differs from $refLabel (no DEM grid: compared in order)"; $mdBad = $true
+                }
+                if ($md.negative_depth_found) { $negative += 'max_depth' }
+            } else {
+                $fr = @($md.errors | Where-Object { $_ -like 'max-depth first row*' })
+                if ($fr.Count -gt 0) { $mdBad = $true }
+            }
+            if ($md.nonfinite_found) { $nonfinite += 'max_depth' }
+        }
+        if ($mdBad) { $invalid += 'max_depth'; $notes += ('max-depth: ' + ($md.errors -join '; ')) }
+        $Row.max_depth_status = $(if (-not $md.present) { 'missing' } elseif ($mdBad) { 'invalid' } elseif ($full) { 'valid' } else { 'checked_quick' })
+    } else {
+        $Row.max_depth_status = 'not_requested'
+    }
     $Row.invalid_output_indices = ($invalid -join ';')
     $Row.nonfinite_output_indices = ($nonfinite -join ';')
-    if ($rows.Count -eq 1) { $Row.rsl_data_rows = $rows[0] } elseif ($rows.Count -gt 1) { $Row.rsl_data_rows = 'inconsistent' }
+    $Row.negative_depth_output_indices = ($negative -join ';')
+    if ($secondsRead -gt 0) { $Row.validation_mb_per_s = $bytesRead / 1MB / $secondsRead }
 
     if ($map.Count -eq 0) { $Row.output_status = 'none_found' }
     elseif ($missing.Count -gt 0) { $Row.output_status = 'incomplete' }
-    elseif ($invalid.Count -gt 0) { $Row.output_status = 'invalid' }
+    elseif ($invalid.Count -gt 0 -or $extra.Count -gt 0) { $Row.output_status = 'invalid' }
     else { $Row.output_status = 'complete' }
 
-    $md = $null
-    if ($Plan.create_max_depth -and $outDir) {
-        $md = Test-MaxDepthFile ([System.IO.Path]::Combine($outDir, ('R{0}_C{1}_max_depth.csv' -f $Run.rainfall_id, $Run.config_id))) $Ctx.ValidationLevel
-        if (-not $md.present) { $notes += 'max-depth file missing' }
-        elseif ($md.errors.Count -gt 0) { $notes += ('max-depth: ' + ($md.errors -join '; ')) }
-        elseif ($null -ne $md.data_rows -and $null -ne $refRows -and $md.data_rows -ne $refRows) { $notes += "max-depth rows $($md.data_rows) differ from RSL rows $refRows" }
-        if ($md.nonfinite_found) { $nonfinite += 'max_depth' ; $Row.nonfinite_output_indices = ($nonfinite -join ';') }
-    }
-
+    # quick never yields 'pass'; an interrupted run is never validated.
     if ($map.Count -eq 0) { $Row.hydro_qc_status = 'not_evaluated' }
+    elseif ($Level -eq 'interrupted_quick_only') { $Row.hydro_qc_status = 'interrupted_quick_only' }
     elseif ($nonfinite.Count -gt 0) { $Row.hydro_qc_status = 'fail_nonfinite_values' }
-    elseif ($Ctx.ValidationLevel -eq 'full') { $Row.hydro_qc_status = 'pass' }
+    elseif ($negative.Count -gt 0) { $Row.hydro_qc_status = 'fail_negative_depth' }
+    elseif ($full) { $Row.hydro_qc_status = 'pass' }
     else { $Row.hydro_qc_status = 'pass_sampled_rows_only' }
+    if ($md -and $md.Contains('check')) { $md.Remove('check') }
     return @{ notes = $notes; max_depth = $md }
 }
 
@@ -1429,8 +1568,12 @@ function Invoke-CityCatRun {
             $touchedInputs = @($changes | Where-Object { $Ctx.InputNames -contains $_.name -or $_.name -eq [System.IO.Path]::GetFileName($Plan.config_path) -or $_.name -eq [System.IO.Path]::GetFileName($Plan.rainfall_path) })
             if ($touchedInputs.Count -gt 0) { Write-RunnerEvent "$($Run.run_id): input file(s) changed during the run: $(($touchedInputs | ForEach-Object { $_.name }) -join ', ')" 'WARN' }
 
+            # QC time is measured separately from the CityCAT process. After Ctrl+C or
+            # a runner error only the quick checks run, and the run is never validated.
+            $valLevel = $Ctx.ValidationLevel
+            if (-not $normalEnd -or $runnerError) { $valLevel = 'interrupted_quick_only' }
             $qcSw = [System.Diagnostics.Stopwatch]::StartNew()
-            $val = Invoke-OutputValidation $Ctx $Run $row $Plan $preLaunch
+            $val = Invoke-OutputValidation $Ctx $Run $row $Plan $preLaunch $valLevel
             $qcSw.Stop()
             $row.qc_duration_s = $qcSw.Elapsed.TotalSeconds
             $meta.validation_notes = $val.notes
@@ -1460,7 +1603,8 @@ function Invoke-CityCatRun {
             if ($runnerError) { $msgs += "runner error: $runnerError" }
             if ($val.notes.Count -gt 0) { $msgs += $val.notes }
             if ($row.execution_status -eq 'success') {
-                if ($row.output_status -eq 'complete' -and $row.hydro_qc_status -like 'pass*') { $row.run_status = 'completed_validated' }
+                if ($row.output_status -eq 'complete' -and $row.hydro_qc_status -eq 'pass') { $row.run_status = 'completed_validated' }
+                elseif ($row.output_status -eq 'complete' -and $row.hydro_qc_status -eq 'pass_sampled_rows_only') { $row.run_status = 'completed_quick_validated' }
                 elseif ($row.output_status -eq 'none_found' -or $row.output_status -eq 'incomplete') { $row.run_status = 'completed_outputs_incomplete' }
                 elseif ($row.output_status -eq 'invalid') { $row.run_status = 'completed_outputs_invalid' }
                 else { $row.run_status = 'completed_qc_failed' }
@@ -1541,6 +1685,11 @@ function Invoke-Main {
     if ($layout -notin @('auto', 'legacy', 'flat')) { $errors += 'output_layout must be auto, legacy or flat' }
     $level = [string](Get-Prop $M 'rsl_validation_level' 'full')
     if ($level -notin @('quick', 'full')) { $errors += 'rsl_validation_level must be quick or full' }
+    $valCfg = Get-Prop $M 'validation'
+    $negTol = ConvertTo-Double ([string](Get-Prop $valCfg 'negative_depth_tolerance_m' 0))
+    if ($null -eq $negTol -or [double]::IsInfinity($negTol) -or $negTol -lt 0) { $errors += 'validation.negative_depth_tolerance_m must be a finite number >= 0' }
+    $centreTol = ConvertTo-Double ([string](Get-Prop $valCfg 'cell_centre_tolerance_m' 0.001))
+    if ($null -eq $centreTol -or [double]::IsInfinity($centreTol) -or $centreTol -le 0) { $errors += 'validation.cell_centre_tolerance_m must be a finite number > 0' }
     $onFailure = [string](Get-Prop $M 'on_failure' 'stop')
     if ($onFailure -notin @('stop', 'continue')) { $errors += 'on_failure must be stop or continue' }
     $consoleMode = [string](Get-Prop $M 'console_mode' 'redirect')
@@ -1592,6 +1741,7 @@ function Invoke-Main {
         ExePath = Resolve-FullPath $exeRaw $workDir; ExeSha = $null
         Launcher = $null; LauncherArgs = @(@(Get-Prop $M 'launcher_args' @()) | ForEach-Object { [string]$_ })
         MonitorInterval = $monitor; PollInterval = $poll; OutputLayout = $layout; ValidationLevel = $level
+        NegativeDepthTolerance = $negTol; CentreTolerance = $centreTol
         FlatDir = Resolve-FullPath ([string](Get-Prop $M 'flat_output_directory' '.')) $workDir
         LogFileName = [string](Get-Prop $M 'citycat_log_name' 'CityCat_Log.txt'); LockName = '.citycat_runner.lock'
         ConsoleMode = $consoleMode
@@ -1623,6 +1773,7 @@ function Invoke-Main {
         working_directory = $workDir; log_root = $logRoot; requested_run_ids = @($runs | ForEach-Object { $_.run_id })
         host = Get-HostInfo; executable = $null; launcher = $ctx.Launcher; inputs = [ordered]@{}
         settings = [ordered]@{ monitor_interval_s = $monitor; output_poll_s = $poll; output_layout = $layout; rsl_validation_level = $level
+            negative_depth_tolerance_m = $negTol; cell_centre_tolerance_m = $centreTol
             on_failure = $onFailure; console_mode = $consoleMode; mesh_source = $meshSource
             mesh_compatibility_config_elements = $ctx.MeshConfigElements; allow_unvalidated_reuse = $ctx.AllowUnvalidatedReuse }
         preflight = [ordered]@{ errors = @(); warnings = @(); runs = @() }
@@ -1718,6 +1869,10 @@ function Invoke-Main {
             $pfWarn += "combined input SHA-256 unavailable ($($ctx.InputSetUnavailable)): existing outputs can never be skipped as previously validated"
         }
         $session.inputs_sha256 = $ctx.InputSetSha
+        if ($level -eq 'full') {
+            if (-not (Initialize-TableValidator)) { $pfErr += "full validation needs the compiled row validator (CityCatTableValidator.cs next to the runner): $($script:ValidatorLoadError)" }
+            elseif ($null -eq (New-GridSpec $ctx.DemHeader $centreTol)) { $pfErr += 'full validation needs the DEM header (inputs.dem) for the extent, cell-centre and duplicate-coordinate checks' }
+        }
         if ($layout -eq 'flat' -and -not (Test-Path -LiteralPath $ctx.FlatDir -PathType Container)) { $pfErr += "flat_output_directory does not exist: $($ctx.FlatDir)" }
         if (Test-Path -LiteralPath $ctx.RegistryCsv -PathType Leaf) {
             $sr = New-Object System.IO.StreamReader($ctx.RegistryCsv)
@@ -1749,7 +1904,7 @@ function Invoke-Main {
         $plans = @{}
         $configCache = @{}
         foreach ($r in $runs) {
-            $plan = [ordered]@{ run_id = $r.run_id; errors = @(); warnings = @(); config = $null; expected = @() }
+            $plan = [ordered]@{ run_id = $r.run_id; errors = @(); warnings = @(); config = $null; expected = @(); expected_active_cells = $r.expected_active_cells }
             $cfgPath = [System.IO.Path]::Combine($workDir, ('CityCat_Config_{0}.txt' -f $r.config_id))
             $rainPath = [System.IO.Path]::Combine($workDir, ('Rainfall_Data_{0}.txt' -f $r.rainfall_id))
             $plan.config_path = $cfgPath; $plan.rainfall_path = $rainPath
@@ -1839,7 +1994,9 @@ function Invoke-Main {
         $stop = $false
         $results = @()
         # blocked_existing_unverified_outputs is a failure; a skip of previously validated outputs is not.
-        $okStatuses = @('completed_validated', 'skipped_previously_validated')
+        # completed_quick_validated (rsl_validation_level quick, as requested) is not a failure either,
+        # but it is never reported as validated and never qualifies for skipping.
+        $okStatuses = @('completed_validated', 'completed_quick_validated', 'skipped_previously_validated')
         foreach ($r in $runs) {
             $plan = $plans[$r.run_id]
             if ($stop) {

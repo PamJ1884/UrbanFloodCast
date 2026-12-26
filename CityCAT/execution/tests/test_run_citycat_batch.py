@@ -269,6 +269,9 @@ class TestSuccessfulRuns(RunnerTestCase):
         s = summary(sessions(wd)[-1])["R1C1"]
         self.assertEqual(s["hydro_qc_status"], "pass_sampled_rows_only")
         self.assertEqual(s["rsl_data_rows"], "")
+        # EX-CR01: quick validation samples rows only and is never reported as validated
+        self.assertEqual(s["run_status"], "completed_quick_validated")
+        self.assertEqual(s["max_depth_status"], "checked_quick")
 
     def test_validate_only_launches_nothing(self):
         wd = make_workdir(self.root, rainfalls=(1,))
@@ -603,6 +606,7 @@ class TestSafeguards(RunnerTestCase):
             os.kill(child, signal.SIGKILL) if pid_alive(child) else None
             self.fail(f"no summary row after SIGINT (exit {proc.returncode}); output:\n{out}")
         self.assertEqual(rows["R1C1"]["run_status"], "interrupted")
+        self.assertEqual(rows["R1C1"]["validation_level"], "interrupted_quick_only")  # EX-CR01
         self.assertEqual(proc.returncode, 3, out)
         time.sleep(0.5)
         self.assertFalse(pid_alive(child))
@@ -643,6 +647,251 @@ class TestSafeguards(RunnerTestCase):
         self.assertRun(run_runner(m2), 0)
         smeta = json.loads((sessions(wd)[-1] / "session_metadata.json").read_text())
         self.assertTrue(any("stale lock" in w for w in smeta["preflight"]["warnings"]))
+
+
+VALIDATOR_HELPER = HERE / "validate_table.ps1"
+
+
+def run_validator(spec: dict, root: Path) -> dict:
+    """Run the runner's compiled row validator (CityCatTableValidator.cs) through tests/validate_table.ps1."""
+    sp = root / f"spec_{time.monotonic_ns()}.json"
+    sp.write_text(json.dumps(spec))
+    cmd = [PWSH, "-NoProfile", "-NonInteractive"] + (["-ExecutionPolicy", "Bypass"] if IS_WINDOWS_PS else []) + [
+        "-File", str(VALIDATOR_HELPER), "-Spec", str(sp)]
+    p = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+    assert p.returncode == 0, p.stdout + p.stderr
+    return json.loads(p.stdout)
+
+
+def rsl_text(rows: list[str], t: float = 0.0) -> str:
+    return f"XCen YCen Depth Vx Vy T_{t:.3f}_sec\r\n" + "".join(r + "\r\n" for r in rows)
+
+
+GRID4 = {"ncols": 4, "nrows": 4, "xllcorner": 0, "yllcorner": 0, "cellsize": 5, "tolerance": 0.001}
+
+
+@unittest.skipUnless(PWSH, "PowerShell (pwsh or powershell.exe) not available")
+class TestTableValidator(unittest.TestCase):
+    """EX-CR01: the compiled row validator used by full validation."""
+
+    def setUp(self):
+        self._td = tempfile.TemporaryDirectory()
+        self.root = Path(self._td.name)
+
+    def tearDown(self):
+        self._td.cleanup()
+
+    def files(self, texts: dict[str, str]) -> list[dict]:
+        out = []
+        for name, text in texts.items():
+            f = self.root / name
+            f.write_bytes(text.encode("utf-8"))
+            out.append({"path": str(f), "max_depth": name.endswith(".csv")})
+        return out
+
+    def test_nonfinite_tokens_and_overflow(self):
+        toks = ["nan", "NaN", "inf", "-Inf", "infinity", "Infinity", "1.#IND", "1.#QNAN", "1.#INF", "-1.#IND",
+                "-nan(ind)", "\u221e", "-\u221e", "1e400", "-1E400"]
+        texts = {f"t{i}.rsl": rsl_text(["2.500 2.500 0.1 0 0", f"7.500 2.500 {t} 0 0", "12.500 2.500 0.1 0 0"])
+                 for i, t in enumerate(toks)}
+        res = run_validator({"grid": GRID4, "negative_depth_tolerance": 0, "files": self.files(texts)}, self.root)["results"]
+        for t, r in zip(toks, res):
+            with self.subTest(token=t):
+                self.assertEqual((r["nonfinite_rows"], r["malformed_rows"], r["first_nonfinite_line"], r["data_rows"]), (1, 0, 3, 3))
+
+    def test_malformed_rows(self):
+        bad = {"four_fields": "7.500 2.500 0.1 0", "six_fields": "7.500 2.500 0.1 0 0 0", "word": "7.500 2.500 abc 0 0",
+               "underscore": "7.500 2.500 1_0 0 0", "hex": "7.500 2.500 0x1 0 0", "two_dots": "7.500 2.500 1.2.3 0 0",
+               "comma_decimal": "7.500 2.500 0,1 0 0", "bare_exponent": "7.500 2.500 1e 0 0"}
+        texts = {f"{k}.rsl": rsl_text(["2.500 2.500 0.1 0 0", "2.500 7.500 0.1 0 0", v, "12.500 2.500 0.1 0 0"]) for k, v in bad.items()}
+        texts["md_bad.csv"] = "XCen,YCen,Depth\r\n2.500,2.500,0.1\r\n7.500,2.500\r\n12.500,,0.1\r\n"
+        res = run_validator({"grid": GRID4, "negative_depth_tolerance": 0, "files": self.files(texts)}, self.root)["results"]
+        for (k, _), r in zip(list(bad.items()), res):
+            with self.subTest(case=k):
+                self.assertEqual((r["malformed_rows"], r["first_malformed_line"], r["data_rows"]), (1, 4, 4))
+        self.assertEqual((res[-1]["malformed_rows"], res[-1]["first_malformed_line"]), (2, 3))
+
+    def test_negative_depth_tolerance(self):
+        texts = {"a.rsl": rsl_text(["2.500 2.500 -0.0005 0 0", "7.500 2.500 -0.002 0 0", "12.500 2.500 -0.000 0 0"])}
+        f = self.files(texts)
+        r0 = run_validator({"grid": GRID4, "negative_depth_tolerance": 0, "files": f}, self.root)["results"][0]
+        r1 = run_validator({"grid": GRID4, "negative_depth_tolerance": 0.001, "files": f}, self.root)["results"][0]
+        self.assertEqual((r0["negative_depth_rows"], r0["first_negative_depth_line"]), (2, 2))  # -0.000 is not negative
+        self.assertEqual((r1["negative_depth_rows"], r1["first_negative_depth_line"]), (1, 3))
+
+    def test_coordinates_grid_extent_duplicates_and_order(self):
+        good = ["2.500 2.500 0 0 0", "7.500 2.500 0 0 0", "2.500 7.500 0 0 0"]
+        texts = {
+            "t0.rsl": rsl_text(good),
+            "reordered.rsl": rsl_text([good[1], good[0], good[2]]),
+            "off_grid.rsl": rsl_text(good[:2] + ["2.500 7.600 0 0 0"]),
+            "outside.rsl": rsl_text(good[:2] + ["22.500 2.500 0 0 0"]),
+            "below.rsl": rsl_text(good[:2] + ["2.500 -2.500 0 0 0"]),
+            "duplicate.rsl": rsl_text(good + ["7.500 2.500 0.1 0 0"]),
+            "within_tol.rsl": rsl_text(["2.5004 2.4996 0 0 0", good[1], good[2]]),
+            "md_other_set.csv": "XCen,YCen,Depth\r\n2.500,2.500,0\r\n7.500,2.500,0\r\n7.500,7.500,0\r\n",
+        }
+        res = {Path(r["path"]).name: r for r in run_validator({"grid": GRID4, "negative_depth_tolerance": 0,
+                                                              "files": self.files(texts)}, self.root)["results"]}
+        t0 = res["t0.rsl"]
+        self.assertEqual(sum(t0[k] for k in ("malformed_rows", "off_grid_rows", "outside_extent_rows", "duplicate_rows")), 0)
+        self.assertNotEqual(res["reordered.rsl"]["coordinate_sha256"], t0["coordinate_sha256"])  # order matters
+        self.assertTrue(res["reordered.rsl"]["same_cells_as_first"])                           # same cells
+        self.assertEqual((res["off_grid.rsl"]["off_grid_rows"], res["off_grid.rsl"]["first_off_grid_line"]), (1, 4))
+        self.assertEqual((res["outside.rsl"]["outside_extent_rows"], res["outside.rsl"]["first_outside_extent_line"]), (1, 4))
+        self.assertEqual(res["below.rsl"]["outside_extent_rows"], 1)
+        self.assertEqual((res["duplicate.rsl"]["duplicate_rows"], res["duplicate.rsl"]["first_duplicate_line"]), (1, 5))
+        self.assertEqual(res["within_tol.rsl"]["coordinate_sha256"], t0["coordinate_sha256"])  # cell index, not text
+        self.assertFalse(res["md_other_set.csv"]["same_cells_as_first"])
+
+    def test_large_file_bounded_memory_and_throughput(self):
+        """>= 200 MB synthetic RSL: memory stays at the PowerShell baseline, throughput is reported."""
+        nc, nr = 2500, 2100
+        big = self.root / "big.rsl"
+        with open(big, "w", newline="") as fh:
+            fh.write("XCen YCen Depth Vx Vy T_0.000_sec\r\n")
+            for i in range(nc):
+                x = f"{446000 + i + 0.5:.3f}"
+                fh.write("".join(f"{x} {129000 + j + 0.5:.3f} 0.010 0.000 0.000\r\n" for j in range(nr)))
+        size = big.stat().st_size
+        self.assertGreaterEqual(size, 200 * 1024 * 1024)
+        grid = {"ncols": nc, "nrows": nr, "xllcorner": 446000, "yllcorner": 129000, "cellsize": 1, "tolerance": 0.001}
+        small = self.files({"small.rsl": rsl_text(["446000.500 129000.500 0 0 0"])})
+        base = run_validator({"grid": grid, "negative_depth_tolerance": 0, "files": small}, self.root)
+        out = run_validator({"grid": grid, "negative_depth_tolerance": 0, "files": [{"path": str(big), "max_depth": False}]}, self.root)
+        r = out["results"][0]
+        self.assertEqual((r["data_rows"], r["malformed_rows"], r["duplicate_rows"], r["off_grid_rows"]), (nc * nr, 0, 0, 0))
+        growth = out["peak_working_set_bytes"] - base["peak_working_set_bytes"]
+        print(f"\n[EX-CR01] full validation of {size / 2**20:.0f} MB, {nc * nr} rows: {r['seconds']:.2f} s, "
+              f"{r['mb_per_s']:.0f} MB/s; peak working set {out['peak_working_set_bytes'] / 2**20:.0f} MiB "
+              f"(baseline {base['peak_working_set_bytes'] / 2**20:.0f} MiB, PowerShell {out['powershell']})")
+        self.assertLess(growth, 64 * 2**20, "memory must not grow with the file size")
+        self.assertGreater(r["mb_per_s"], 5.0)
+
+
+class TestFullValidation(RunnerTestCase):
+    """EX-CR01: every row of every output is validated at rsl_validation_level full."""
+
+    def fresh(self) -> Path:
+        self._n = getattr(self, "_n", 0) + 1
+        d = self.root / f"case{self._n}"
+        d.mkdir()
+        return d
+
+    def run_one(self, behaviour: dict, code: int, **over) -> tuple[dict, list[dict], dict]:
+        wd = make_workdir(self.fresh(), rainfalls=(1,))
+        m = write_manifest(wd, [{"rainfall_id": 1, "config_id": 1, "mesh_mode": "none"}], {"default": behaviour}, **over)
+        p = run_runner(m)
+        self.assertRun(p, code)
+        sd = sessions(wd)[-1]
+        meta = json.loads((sd / "runs" / "R1C1" / "run_metadata.json").read_text())
+        return summary(sd)["R1C1"], [r for r in read_csv(sd / "rsl_validation.csv")], meta
+
+    def test_clean_run_records_full_checks(self):
+        s, val, meta = self.run_one({}, 0)
+        self.assertEqual((s["run_status"], s["hydro_qc_status"], s["max_depth_status"]), ("completed_validated", "pass", "valid"))
+        self.assertTrue(all(v["malformed_rows"] == "0" and v["duplicate_coordinate_rows"] == "0" for v in val))
+        self.assertEqual({v["coordinate_sha256"] for v in val}.__len__(), 1)
+        self.assertEqual([v["coordinates_match_reference"] for v in val], ["true"] * 4)
+        self.assertGreater(float(s["validation_mb_per_s"]), 0)
+        self.assertGreaterEqual(float(s["qc_duration_s"]), 0)
+
+    def test_malformed_interior_rows(self):
+        s, val, _ = self.run_one({"row_overrides": {"2": {"150": "446342.500 129217.500 0.010 0.000",
+                                                          "151": "446342.500 129222.500 abc 0.000 0.000"}}}, 1)
+        self.assertEqual(s["run_status"], "completed_outputs_invalid")
+        self.assertEqual(s["invalid_output_indices"], "2")
+        v2 = [v for v in val if v["output_index"] == "2"][0]
+        self.assertEqual((v2["malformed_rows"], v2["first_problem_line"]), ("2", "152"))
+        self.assertIn("first at line 152", v2["errors"])
+
+    def test_interior_nonfinite_and_overflow(self):
+        for tok in ("1.#INF", "1e400"):
+            with self.subTest(token=tok):
+                s, val, _ = self.run_one({"row_overrides": {"1": {"200": f"446392.500 129217.500 {tok} 0.000 0.000"}}}, 1)
+                self.assertEqual((s["run_status"], s["hydro_qc_status"], s["nonfinite_output_indices"]),
+                                 ("completed_qc_failed", "fail_nonfinite_values", "1"))
+
+    def test_negative_depth_beyond_and_within_tolerance(self):
+        beh = {"row_overrides": {"3": {"10": "446342.500 129267.500 -0.0005 0.000 0.000"}}}
+        s, _, _ = self.run_one(beh, 1)
+        self.assertEqual((s["run_status"], s["hydro_qc_status"], s["negative_depth_output_indices"]),
+                         ("completed_qc_failed", "fail_negative_depth", "3"))
+        s, _, _ = self.run_one(beh, 0, validation={"negative_depth_tolerance_m": 0.001})
+        self.assertEqual((s["run_status"], s["hydro_qc_status"]), ("completed_validated", "pass"))
+
+    def test_coordinates_off_grid_outside_duplicate_and_reordered(self):
+        cases = {
+            "off_grid": ({"1": {"5": "446342.700 129242.500 0.001 0.000 0.000"}}, "not on a DEM cell centre"),
+            "outside": ({"1": {"5": "446442.500 129242.500 0.001 0.000 0.000"}}, "outside the DEM extent"),
+            "duplicate": ({"1": {"5": "446342.500 129217.500 0.001 0.000 0.000"}}, "duplicate coordinate"),
+            "reordered": ({"2": {"0": "446342.500 129222.500 0.002 0.000 0.000", "1": "446342.500 129217.500 0.002 0.000 0.000"}},
+                          "differs from T0"),
+        }
+        for name, (ov, needle) in cases.items():
+            with self.subTest(case=name):
+                s, val, _ = self.run_one({"row_overrides": ov}, 1)
+                bad = [v for v in val if v["valid"] == "false"]
+                self.assertEqual(s["run_status"], "completed_outputs_invalid")
+                self.assertEqual(len(bad), 1)
+                self.assertIn(needle, bad[0]["errors"])
+
+    def test_max_depth_missing_malformed_inconsistent(self):
+        cases = {
+            "missing": ({"max_depth_skip": True}, "missing", "max-depth file missing"),
+            "malformed": ({"row_overrides": {"max_depth": {"7": "446342.500,129252.500"}}}, "invalid", "malformed"),
+            "fewer_rows": ({"max_depth_rows": 399}, "invalid", "differ from RSL rows 400"),
+            "other_cell": ({"row_overrides": {"max_depth": {"0": "446347.500,129217.500,0.01"}}}, "invalid", "duplicate"),
+        }
+        for name, (beh, status, needle) in cases.items():
+            with self.subTest(case=name):
+                s, _, meta = self.run_one(beh, 1)
+                self.assertEqual((s["run_status"], s["output_status"], s["max_depth_status"]),
+                                 ("completed_outputs_invalid", "invalid", status))
+                self.assertIn("max_depth", s["invalid_output_indices"])
+                self.assertIn(needle, s["message"])
+
+    def test_expected_active_cells(self):
+        s, val, _ = self.run_one({}, 1, validation={"expected_active_cells": 399})
+        self.assertEqual(s["run_status"], "completed_outputs_invalid")
+        self.assertEqual([v["active_cells_ok"] for v in val], ["false"] * 4)
+        wd = make_workdir(self.fresh(), rainfalls=(1,))
+        m = write_manifest(wd, [{"rainfall_id": 1, "config_id": 1, "mesh_mode": "none", "expected_active_cells": 400}],
+                           validation={"expected_active_cells": 399})
+        self.assertRun(run_runner(m), 0)  # the per-run value overrides the global one
+
+    def test_duplicate_and_unexpected_indices(self):
+        s, _, _ = self.run_one({"duplicate_index": 2}, 1)
+        self.assertEqual(s["run_status"], "completed_outputs_invalid")
+        self.assertIn("duplicate output indices: 2", s["message"])
+        s, _, _ = self.run_one({"outputs_to_write": 5}, 1)
+        self.assertEqual((s["run_status"], s["output_status"]), ("completed_outputs_invalid", "invalid"))
+        self.assertIn("unexpected output indices: 4", s["message"])
+
+    def test_full_validation_needs_dem(self):
+        wd = make_workdir(self.root, rainfalls=(1,))
+        m = write_manifest(wd, [{"rainfall_id": 1, "config_id": 1, "mesh_mode": "none"}], inputs={"dem": None})
+        p = run_runner(m, "-ValidateOnly")
+        self.assertRun(p, 2)
+        self.assertIn("full validation needs the DEM header", p.stdout)
+
+    @unittest.skipIf(os.name == "nt", "POSIX signals")
+    def test_interrupted_run_is_quick_only(self):
+        wd = make_workdir(self.root, rainfalls=(1,))
+        m = write_manifest(wd, [{"rainfall_id": 1, "config_id": 1, "mesh_mode": "none"}],
+                           {"default": {"outputs_to_write": 2, "hang_after_outputs_seconds": 60}})
+        proc = subprocess.Popen(pwsh_cmd(m), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        deadline = time.monotonic() + 40
+        out_dir = wd / "R1C1_SurfaceMaps"
+        while time.monotonic() < deadline and len(list(out_dir.glob("*.rsl")) if out_dir.exists() else []) < 2:
+            time.sleep(0.2)
+        time.sleep(0.5)
+        proc.send_signal(signal.SIGINT)
+        out, _ = proc.communicate(timeout=60)
+        s = summary(sessions(wd)[-1])["R1C1"]
+        self.assertEqual(proc.returncode, 3, out)
+        self.assertEqual((s["run_status"], s["validation_level"], s["hydro_qc_status"]),
+                         ("interrupted", "interrupted_quick_only", "interrupted_quick_only"))
 
 
 def parse_dotnet_utc(text: str) -> datetime:
@@ -815,9 +1064,11 @@ class TestExistingOutputs(RunnerTestCase):
         wd = make_workdir(self.root, rainfalls=(1,))
         self.assertRun(run_runner(self.one_run(wd, rsl_validation_level="quick")), 0)
         reg = read_csv(wd / "citycat_runner_logs" / "run_registry.csv")[0]
+        # EX-CR01: a quick-validated run is completed_quick_validated (was completed_validated in Round 1.1)
         self.assertEqual((reg["run_status"], reg["validation_level"], reg["hydro_qc_status"]),
-                         ("completed_validated", "quick", "pass_sampled_rows_only"))
-        self.assert_blocked_after_change(wd, self.one_run(wd), "validated at level 'quick', only full qualifies")
+                         ("completed_quick_validated", "quick", "pass_sampled_rows_only"))
+        # EX-CR01: the quick run is no longer completed_validated, so there is no candidate entry at all
+        self.assert_blocked_after_change(wd, self.one_run(wd), "no completed_validated entry")
 
     def test_old_registry_schema_rejected_in_preflight(self):
         wd = make_workdir(self.root, rainfalls=(1,))

@@ -13,6 +13,11 @@
   "output_layout": "auto",
   "flat_output_directory": ".",
   "rsl_validation_level": "full",
+  "validation": {
+    "negative_depth_tolerance_m": 0,
+    "cell_centre_tolerance_m": 0.001,
+    "expected_active_cells": 400
+  },
   "on_failure": "stop",
   "console_mode": "redirect",
   "hash_inputs": true,

@@ -23,7 +23,12 @@ the working directory::
 Keys: exit_code, outputs_to_write, skip_indices, layout, init_seconds,
 seconds_per_output, nan_at_index, write_log, wrong_header_time_index,
 empty_index, mesh_files, require_mesh_on_rmesh, allocate_mb, hang_seconds,
-stdout_text, stderr_text, log_rc_override.
+stdout_text, stderr_text, log_rc_override,
+row_overrides ({"<k>|max_depth": {"<data row index>": "replacement line"}}),
+max_depth_skip, max_depth_rows (keep only the first N rows), duplicate_index
+(also write T<k> under a second file name), touch_files (rewrite these files
+in the working directory, e.g. a mesh file during a run),
+hang_after_outputs_seconds.
 """
 
 from __future__ import annotations
@@ -153,6 +158,10 @@ def main() -> int:
     n_write = beh.get("outputs_to_write")
     n_write = n_expected if n_write is None else int(n_write)
     skip = set(beh.get("skip_indices", []))
+    overrides = beh.get("row_overrides", {})
+    for name in beh.get("touch_files", []):
+        with open(wd / name, "a", newline="") as fh:
+            fh.write("touched during run" + CRLF)
     for k in range(n_write):
         t = k * freq
         name = f"R{r}_C{c}_T{k}_{fmt_minutes(t)}min.rsl"
@@ -162,21 +171,35 @@ def main() -> int:
             time.sleep(float(beh.get("seconds_per_output", 0.0)))
         log_line(f"Started writing file {name} at {now_full()}")
         hdr_t = t + 7.0 if beh.get("wrong_header_time_index") == k else t
+        rows_k = overrides.get(str(k), {})
         with open(out_dir / name, "w", newline="") as fh:
             fh.write(f"XCen YCen Depth Vx Vy T_{hdr_t:.3f}_sec{CRLF}")
             if beh.get("empty_index") == k:
                 continue
+            n = 0
             for i in range(ncols):
                 for j in range(nrows):
                     depth = "nan" if beh.get("nan_at_index") == k and i == 0 and j == 0 else f"{0.001 * k:.3f}"
-                    fh.write(f"{x0 + (i + 0.5) * cs:.3f} {y0 + (j + 0.5) * cs:.3f} {depth} 0.000 0.000{CRLF}")
+                    line = rows_k.get(str(n), f"{x0 + (i + 0.5) * cs:.3f} {y0 + (j + 0.5) * cs:.3f} {depth} 0.000 0.000")
+                    fh.write(line + CRLF)
+                    n += 1
+        if beh.get("duplicate_index") == k:
+            (out_dir / f"R{r}_C{c}_T{k}_{fmt_minutes(t)}.0min.rsl").write_bytes((out_dir / name).read_bytes())
 
-    if n_write >= n_expected:
+    if beh.get("hang_after_outputs_seconds"):
+        time.sleep(float(beh["hang_after_outputs_seconds"]))
+    if n_write >= n_expected and not beh.get("max_depth_skip"):
+        rows_md = overrides.get("max_depth", {})
+        keep = beh.get("max_depth_rows")
         with open(out_dir / f"R{r}_C{c}_max_depth.csv", "w", newline="") as fh:
             fh.write("XCen,YCen,Depth" + CRLF)
+            n = 0
             for i in range(ncols):
                 for j in range(nrows):
-                    fh.write(f"{x0 + (i + 0.5) * cs:.3f},{y0 + (j + 0.5) * cs:.3f},0.010{CRLF}")
+                    if keep is not None and n >= int(keep):
+                        break
+                    fh.write(rows_md.get(str(n), f"{x0 + (i + 0.5) * cs:.3f},{y0 + (j + 0.5) * cs:.3f},0.010") + CRLF)
+                    n += 1
     if log:
         log.close()
     del ballast
