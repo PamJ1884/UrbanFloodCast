@@ -12,11 +12,13 @@ with the DNO, U-RNN and SWE-GNN surrogates.
 | `run_manifest.example.json` | Mesh-reuse equivalence test on the 400-cell box | – |
 | `tests/` | Unit tests, runner integration tests, mock CityCAT, synthetic logs, `validate_table.ps1` (runs the row validator on given files; also for throughput checks on BLADES) | Linux and BLADES (Windows PowerShell 5.1) |
 
-> **Status: not yet approved for production.** The runner has been executed
-> only on Linux with PowerShell 7.7.1 against a mock executable. It has not run
-> under Windows PowerShell 5.1 and has never launched the real CityCAT. See
-> [Testing](#testing) and run the [BLADES acceptance procedure](#blades-acceptance-procedure)
-> first.
+> **Status: not yet approved for production.** The Round 1.2 code (`4cd36e7`)
+> passed the test suite under Windows PowerShell 5.1 on BLADES and ran the
+> 400-cell box with the real new CityCAT build (three mesh modes, EQUAL).
+> The Round 2 code has so far been executed only on Linux with PowerShell
+> 7.7.1 against the mock executable. See [Testing](#testing) and repeat the
+> [BLADES acceptance procedure](#blades-acceptance-procedure) before any
+> production run.
 
 ## Quick start (BLADES)
 
@@ -628,7 +630,7 @@ python analyse_citycat_performance.py log --log CityCat_Log.txt --runtime 7200 -
     [--rsl-dir R1C1_SurfaceMaps] [--launch-local 2026-07-21T19:06:16] [--end-local ...] --out-dir out
 python analyse_citycat_performance.py compare-outputs --dir-a A --dir-b B --runtime 900 --frequency 300 \
     [--expected-cells 400] [--abs-tol 0] [--abs-tol-depth X] [--abs-tol-velocity Y] [--neg-depth-tol 0] \
-    [--no-max-depth] [--prefix-a R1_C1] [--prefix-b R2_C1] [--out-csv diff.csv]
+    [--no-max-depth] [--dem Domain_DEM.asc [--cell-centre-tol 0.001]] [--prefix-a R1_C1] [--prefix-b R2_C1] [--out-csv diff.csv]
 ```
 
 `log` mode accepts `--rainfall-id` / `--config-id`; otherwise the run is
@@ -691,10 +693,35 @@ counts per side, coordinate mismatches, max absolute differences (empty when
 no row could be compared) and the tolerances used. Two equally incomplete or
 equally invalid simulations are never EQUAL.
 
-Duplicate and coordinate-set checks keep the exact coordinate pairs
-(16 bytes each, about 100 bytes per cell with set overhead) of the current
-file and of T0 per directory: roughly 3 GB per file per side for Boulder.
-There are no hash collisions.
+**Memory and speed (`--dem`).** Without `--dem`, duplicate and
+coordinate-set checks keep the exact coordinate pairs (16 bytes each, about
+100 bytes per cell with set overhead) of the current file and of T0 per
+directory: roughly 3 GB per file per side for Boulder. With `--dem
+Domain_DEM.asc` every coordinate is mapped to its DEM cell: one bit per cell
+for duplicates and for the set comparison with T0 (Boulder ≈ 88 M cells ≈
+11 MB per bit array, four of them), plus a SHA-256 of the ordered cell
+stream (equal to T0's: the set check is skipped). Coordinates outside the
+DEM or more than `--cell-centre-tol` (default 0.001 m) from a cell centre
+are reported (`off_grid_rows_*`, `outside_extent_rows_*`) and make the
+result DIFFERENT. Both methods give identical results on every comparator
+test (the whole test class is re-run with a DEM). Lines that are identical
+in A and B are parsed once; a byte-identical pair (`byte_identical`) is read
+and validated once and its numeric comparison skipped. Every row is still
+validated.
+
+Measured on Linux (Python 3.12, synthetic pair of 2 × 205 MB, 5.25 M rows
+each):
+
+| Case | Throughput (both sides) | Peak memory |
+|---|---|---|
+| near-identical pair, exact method | 42 MB/s | 1278 MiB |
+| near-identical pair, `--dem` | 42 MB/s | 23 MiB |
+| every row different, `--dem` | 25 MB/s | 23 MiB |
+| previous implementation (Round 1.1), near-identical | 23 MB/s | 1273 MiB |
+
+Extrapolated to Boulder (39 outputs of 1.3 GB per side, ≈ 101 GB read):
+about 40 minutes for (near-)identical runs and about 70 minutes when every
+row differs, both below 2 hours. Use `--dem` for Boulder.
 
 `log` mode analyses historical logs (e.g. the Stockbridge Phase 2/3 runs). With
 `--rsl-dir`, write estimates come from the files' modification times. The
@@ -707,7 +734,7 @@ Executed on 2026-12-19 (Round 1 corrections re-run on 2026-12-22, Round 1.1, 1.2
 
 | Test | Where | Result |
 |---|---|---|
-| `test_analyse_citycat_performance.py` (57 tests: phases, midnight rollover with full and time-only dates, incomplete runs, missing entries, invalid timestamps, non-monotonic and duplicate entries, 60/90 s frequencies, stale and mismatched logs, unrecognised events, write/solver estimates, schema, session reconciliation; Round 1: output comparison incl. header-only, NaN/negative depth, truncated, duplicate/unexpected indices, malformed rows, overflow, Windows non-finite tokens, max-depth, tolerances, 400-cell case; timing QC incl. exclusion of other-run entries, stale/non-monotonic/UTC-offset/missing log, negative estimates, provenance; Round 1.1: max-depth row count vs RSL and `--expected-cells`, max-depth missing in both and `--no-max-depth`, coordinate set vs T0 for RSL and max-depth, same-directory refusal; Round 2 EX-CR08: normalised metric formulas, wall-clock fallback, not computed for unvalidated runs and for log metrics when timing is unreliable) | Linux | 57/57 pass |
+| `test_analyse_citycat_performance.py` (85 tests: phases, midnight rollover with full and time-only dates, incomplete runs, missing entries, invalid timestamps, non-monotonic and duplicate entries, 60/90 s frequencies, stale and mismatched logs, unrecognised events, write/solver estimates, schema, session reconciliation; Round 1: output comparison incl. header-only, NaN/negative depth, truncated, duplicate/unexpected indices, malformed rows, overflow, Windows non-finite tokens, max-depth, tolerances, 400-cell case; timing QC incl. exclusion of other-run entries, stale/non-monotonic/UTC-offset/missing log, negative estimates, provenance; Round 1.1: max-depth row count vs RSL and `--expected-cells`, max-depth missing in both and `--no-max-depth`, coordinate set vs T0 for RSL and max-depth, same-directory refusal; Round 2 EX-CR08: normalised metric formulas, wall-clock fallback, not computed for unvalidated runs and for log metrics when timing is unreliable; EX-CR09: all 25 comparator tests re-run with `--dem` (identical results), byte-identical pairs validated once, off-grid/outside rows and invalid DEM with `--dem`, 2 × 205 MB pair with bounded memory and throughput) | Linux | 85/85 pass |
 | `test_run_citycat_batch.py` (82 tests, mock CityCAT: create/reuse, variable frequency, flat/legacy, quick/full, validate-only, backup, exit codes, missing/empty/invalid/NaN outputs, crash, timeout, launch failure, duplicate IDs, missing inputs, executable hash, no-overwrite, stale log, mesh reuse gating and incompatibility, explicit mesh files, concurrent runner, SIGINT, SIGKILL and stale-lock recovery, CSV schema; Round 1: existing unverified/previously validated outputs, changed outputs or config after validation, failed-run leftovers, pre-existing max-depth file, `-ValidateOnly` skip/block report, old registry schema, overhead columns; Round 1.1: changed DEM, changed green areas, input hashes unavailable, quick validation then full; Round 2 EX-CR01: compiled row validator (15 non-finite/overflow tokens, 8 malformed-row kinds, negative depth vs tolerance, off-grid, outside extent, duplicates, reordered rows, max-depth cell set, ≥ 200 MB file with memory bound and throughput), full validation through the runner (interior malformed rows, interior non-finite and overflow, negative depth beyond/within tolerance, off-grid/outside/duplicate/reordered coordinates, max-depth missing/malformed/inconsistent, expected_active_cells, duplicate and unexpected indices, DEM required, interrupted run quick only); EX-CR03: optional spatial input added/removed/modified, input modified after pre-flight, create with exit 0 but invalid outputs, quick-validated create, mesh modified during reuse, single mesh file and a no-flag run that modifies it, conservative config comparison and recorded relaxation, explicit files flag and first-use hashing, spatial initial water level declaration; EX-CR04: execution-plan transitions, injected runner exception, child still running keeps the lock, hard-kill recovery of pending and running runs with incremental observations, ISO dates in every JSON file; EX-CR07: contention columns present and unavailable with source on Linux, sampling cost, `contention_flag` on synthetic samples (quiet, busy CPU, other CityCAT, low RAM, sustained and intermittent paging, configurable threshold); EX-CR08: `launch_delay_s` and `process_runtime_s` with sources and analyser pass-through, not-launched sources, disk estimate ok/warning/failure and bytes-per-row sources) | Linux, **pwsh 7.7.1** | 82/82 pass |
 | `compare-outputs` and `log` on real CityCAT outputs of the 400-cell infiltration box (`03_experiments/CityCAT_Box_exp/citycat_infiltration_test`, 7200 s / 60 s, 121 outputs; read only) | Linux | R1C1 vs a byte copy EQUAL (121 × 400 + max-depth, max-depth cells = T0 cells); same directory refused (exit 2); C1 vs C2 DIFFERENT; `--expected-cells 399` DIFFERENT; log `timing_qc_status = ok` |
 | PSScriptAnalyzer 1.25.0 `PSUseCompatibleSyntax` (5.1), `PSUseCompatibleCommands` / `PSUseCompatibleTypes` (profile `win-48_x64_10.0.17763.0_5.1…framework`) | Linux, static | no findings (the rules were confirmed to flag `??`, `-AsHashtable` and `Path.GetRelativePath`) |
@@ -773,8 +800,14 @@ $env:CITYCAT_TEST_PWSH="powershell.exe"; python -m unittest discover -s CityCAT\
 
 ## Known limitations
 
-* Not yet run on Windows or with real CityCAT (above). Until the acceptance
-  procedure passes, treat all Windows-specific behaviour as unverified.
+* Round 2 code not yet run on Windows or with real CityCAT (above). Until
+  the acceptance procedure passes again, treat the new Windows-specific code
+  as unverified: `Add-Type` compilation of `CityCatTableValidator.cs`, the
+  CIM performance counters, `GetProcessIoCounters`, `File.Replace`, and the
+  child-exit check before the lock is released.
+* `launch_delay_s` on Linux can be slightly negative (OS start time from
+  `/proc` has 10 ms resolution and its own clock); the source column says
+  so. On Windows both times come from the same clock.
 * `-rmesh` log lines of the new build are unknown; `mesh_phase_s` for reuse
   runs may be empty or mean regeneration. Unknown timed lines are listed in
   `unrecognised_timed_events`.
@@ -795,10 +828,9 @@ $env:CITYCAT_TEST_PWSH="powershell.exe"; python -m unittest discover -s CityCAT\
   statically (Roslyn with C# 5 language rules, positive control rejected);
   compilation by Windows PowerShell 5.1's `Add-Type` is still to be
   confirmed on BLADES.
-* `compare-outputs` is pure Python and reads both directories row by row,
-  which is fast for the 400-cell box (121 outputs in 0.2 s) but would take
-  hours for Boulder and needs about 3 GB per file per side for the
-  duplicate and coordinate-set checks.
+* `compare-outputs` is pure Python (standard library): about 40–70 minutes
+  for a Boulder pair with `--dem`, measured on Linux and extrapolated, not
+  measured on BLADES. Without `--dem` it needs about 3 GB per file per side.
 * `--neg-depth-tol 0` and `--abs-tol 0` are defaults, not CityCAT-confirmed
   values.
 * The per-run backup runs before that run's summary row is appended, so that

@@ -755,5 +755,154 @@ class TestNormalisedMetrics(unittest.TestCase):
         self.assertIsNotNone(perf.get("runtime_s_per_sim_hour"))  # process metrics are kept
 
 
+
+def auto_dem_grid(*dirs: Path) -> "acp.DemGrid":
+    """A DEM grid (cell 0.5 m) whose cell centres include every coordinate in
+    the test files (all test coordinates are multiples of 0.5 m)."""
+    xs, ys = [], []
+    for d in dirs:
+        for f in list(d.glob("*.rsl")) + list(d.glob("*.csv")) if d.is_dir() else []:
+            for line in f.read_text(errors="replace").splitlines()[1:]:
+                toks = line.replace(",", " ").split()
+                try:
+                    x, y = float(toks[0]), float(toks[1])
+                except (IndexError, ValueError):
+                    continue
+                if x == x and y == y and abs(x) < 1e12 and abs(y) < 1e12:
+                    xs.append(x)
+                    ys.append(y)
+    if not xs:
+        return acp.DemGrid(1, 1, 0.0, 0.0, 0.5, 0.001)
+    cs = 0.5
+    return acp.DemGrid(int(round((max(xs) - min(xs)) / cs)) + 1, int(round((max(ys) - min(ys)) / cs)) + 1,
+                       min(xs) - cs / 2, min(ys) - cs / 2, cs, 0.001)
+
+
+class TestCompareOutputsWithDem(TestCompareOutputs):
+    """EX-CR09: every comparator test again, with the DEM cell bit array
+    (--dem) instead of the exact coordinate sets: identical results."""
+
+    def setUp(self):
+        super().setUp()
+        self._orig = acp.compare_outputs
+
+        def with_dem(dir_a, dir_b, **kw):
+            if kw.get("grid") is None:
+                kw["grid"] = auto_dem_grid(Path(dir_a), Path(dir_b))
+            return self._orig(dir_a, dir_b, **kw)
+        acp.compare_outputs = with_dem
+
+    def tearDown(self):
+        acp.compare_outputs = self._orig
+        super().tearDown()
+
+
+class TestCompareAtScale(unittest.TestCase):
+    """EX-CR09: --dem mode, byte-identical pairs, bounded memory."""
+
+    def setUp(self):
+        self._td = tempfile.TemporaryDirectory()
+        self.root = Path(self._td.name)
+        self.a, self.b = self.root / "a", self.root / "b"
+
+    def tearDown(self):
+        self._td.cleanup()
+
+    def dem(self, ncols=3, nrows=1) -> Path:
+        f = self.root / "dem.asc"
+        f.write_text(f"ncols {ncols}\nnrows {nrows}\nxllcorner 446340\nyllcorner 129215\ncellsize 5\nNODATA_value -9999\n")
+        return f
+
+    def cli(self, *extra: str, runtime: str = "300") -> tuple[int, list[dict]]:
+        out = self.root / "x.csv"
+        args = ["compare-outputs", "--dir-a", str(self.a), "--dir-b", str(self.b), "--runtime", runtime, "--frequency", "300",
+                "--no-max-depth", "--out-csv", str(out), *extra]
+        with contextlib.redirect_stdout(io.StringIO()):
+            code = acp.main(args)
+        return code, read_rows(out)
+
+    def test_byte_identical_pair_validated_once_and_still_checked(self):
+        for k in (0, 1):
+            write_rsl(self.a, k)
+            (self.b / f"R2_C1_T{k}_{k * 5}min.rsl").parent.mkdir(exist_ok=True)
+            (self.b / f"R2_C1_T{k}_{k * 5}min.rsl").write_bytes((self.a / f"R1_C1_T{k}_{k * 5}min.rsl").read_bytes())
+        code, rows = self.cli("--dem", str(self.dem()))
+        self.assertEqual(code, 0)
+        self.assertEqual([r["byte_identical"] for r in rows if r["kind"] == "rsl"], ["true", "true"])
+        self.assertEqual([r["coordinate_check"] for r in rows if r["kind"] == "rsl"], ["dem_cell_bits"] * 2)
+        # identical but invalid content is still DIFFERENT (validated, not skipped)
+        bad = ["446342.500 129217.500 nan 0 0", "446347.500 129217.500 0.01 0 0", "446352.500 129217.500 0.01 0 0"]
+        for d, r in ((self.a, 1), (self.b, 2)):
+            write_rsl(d, 1, r=r, rows=bad)
+        code, rows = self.cli("--dem", str(self.dem()))
+        self.assertEqual(code, 1)
+        t1 = [r for r in rows if r["output_index"] == "1"][0]
+        self.assertEqual((t1["byte_identical"], t1["nonfinite_rows_a"], t1["nonfinite_rows_b"]), ("true", "1", "1"))
+
+    def test_dem_off_grid_outside_and_bad_dem(self):
+        rows = ["446342.500 129217.500 0.01 0 0", "446347.700 129217.500 0.01 0 0", "446372.500 129217.500 0.01 0 0"]
+        for d, r in ((self.a, 1), (self.b, 2)):
+            write_rsl(d, 0, r=r, rows=rows)
+        code, out = self.cli("--dem", str(self.dem()), runtime="0")
+        self.assertEqual(code, 1)
+        t0 = out[0]
+        self.assertEqual((t0["off_grid_rows_a"], t0["outside_extent_rows_a"]), ("1", "1"))
+        self.assertIn("not on a DEM cell centre", t0["reasons"])
+        self.assertIn("outside the DEM extent", t0["reasons"])
+        code, out = self.cli(runtime="0")  # exact method: no grid checks, the rows themselves are fine
+        self.assertEqual((code, out[0]["coordinate_check"], out[0]["off_grid_rows_a"]), (0, "exact_coordinate_set", ""))
+        bad = self.root / "bad.asc"
+        bad.write_text("not a grid\n")
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as cm:
+            self.cli("--dem", str(bad), runtime="0")
+        self.assertEqual(cm.exception.code, 2)
+
+    def test_large_pair_bounded_memory_and_throughput(self):
+        """>= 200 MB per side, --dem: memory bounded by the grid; throughput and Boulder extrapolation reported."""
+        nc, nr = 2500, 2100
+        self.a.mkdir()
+        self.b.mkdir()
+        fa = self.a / "R1_C1_T0_0min.rsl"
+        with open(fa, "w", newline="") as fh:
+            fh.write("XCen YCen Depth Vx Vy T_0.000_sec\r\n")
+            for i in range(nc):
+                x = f"{446000 + i + 0.5:.3f}"
+                fh.write("".join(f"{x} {129000 + j + 0.5:.3f} 0.010 0.000 0.000\r\n" for j in range(nr)))
+        data = fa.read_bytes()
+        (self.b / "R2_C1_T0_0min.rsl").write_bytes(data.replace(b" 0.010 ", b" 0.011 ", 1))  # one row differs
+        size = len(data)
+        del data
+        self.assertGreaterEqual(size, 200 * 2**20)
+        dem = self.root / "dem.asc"
+        dem.write_text(f"ncols {nc}\nnrows {nr}\nxllcorner 446000\nyllcorner 129000\ncellsize 1\nNODATA_value -9999\n")
+        script = (
+            "import sys, time, json\n"
+            f"sys.path.insert(0, {str(EXECUTION)!r})\n"
+            "import analyse_citycat_performance as acp\n"
+            "t = time.perf_counter()\n"
+            f"code = acp.main(['compare-outputs', '--dir-a', {str(self.a)!r}, '--dir-b', {str(self.b)!r}, '--runtime', '0', "
+            f"'--frequency', '300', '--no-max-depth', '--abs-tol', '0.01', '--dem', {str(dem)!r}])\n"
+            "dt = time.perf_counter() - t\n"
+            # VmHWM: peak resident set of this process image (ru_maxrss would include the parent at fork)
+            "rss = None\n"
+            "try:\n"
+            "    for ln in open('/proc/self/status'):\n"
+            "        if ln.startswith('VmHWM:'): rss = int(ln.split()[1]) * 1024\n"
+            "except OSError:\n    pass\n"
+            "print(json.dumps({'code': code, 'seconds': dt, 'maxrss': rss}))\n")
+        import subprocess
+        p = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=900)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        r = json.loads(p.stdout.strip().splitlines()[-1])
+        self.assertEqual(r["code"], 0)
+        mbps = 2 * size / 2**20 / r["seconds"]
+        boulder_h = 2 * 39 * 1.3e9 / (mbps * 2**20) / 3600
+        print(f"\n[EX-CR09] compare-outputs --dem on 2 x {size / 2**20:.0f} MB ({nc * nr} rows each): {r['seconds']:.1f} s, "
+              f"{mbps:.1f} MB/s over both sides, peak RSS {('%.0f MiB' % (r['maxrss'] / 2**20)) if r['maxrss'] else 'n/a'}; "
+              f"extrapolated to 39 outputs of 1.3 GB per side: {boulder_h:.2f} h")
+        if r["maxrss"] is not None:
+            self.assertLess(r["maxrss"], 150 * 2**20, "memory must not grow with the number of rows")
+
+
 if __name__ == "__main__":
     unittest.main()

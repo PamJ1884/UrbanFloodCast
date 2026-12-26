@@ -48,6 +48,8 @@ from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
+from array import array
 import json
 import math
 import os
@@ -947,7 +949,8 @@ COMPARE_COLUMNS = [
     "malformed_rows_a", "malformed_rows_b", "nonfinite_rows_a", "nonfinite_rows_b",
     "negative_depth_rows_a", "negative_depth_rows_b", "duplicate_coordinates_a", "duplicate_coordinates_b",
     "coordinate_mismatches", "coordinate_set_reference_a", "coordinate_set_reference_b",
-    "coordinates_not_in_reference_a", "coordinates_not_in_reference_b", "max_abs_diff_depth", "max_abs_diff_vx", "max_abs_diff_vy",
+    "coordinates_not_in_reference_a", "coordinates_not_in_reference_b", "coordinate_check", "byte_identical",
+    "off_grid_rows_a", "off_grid_rows_b", "outside_extent_rows_a", "outside_extent_rows_b", "max_abs_diff_depth", "max_abs_diff_vx", "max_abs_diff_vy",
     "abs_tol_depth", "abs_tol_velocity", "neg_depth_tol", "expected_cells", "expected_outputs",
 ]
 
@@ -1002,75 +1005,209 @@ def minutes_label_consistent(label: str, t: float) -> bool:
     return abs(float(label) * 60.0 - t) <= tol
 
 
-class _Side:
-    """Per-file statistics of one side (A or B) of a comparison."""
+_NUM = r"[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?"
+# One compiled match per line (fast path); anything else goes through
+# parse_data_row, so the classification is unchanged.
+RSL_LINE_RX = re.compile(rf"^[ \t]*({_NUM})[ \t]+({_NUM})[ \t]+({_NUM})[ \t]+({_NUM})[ \t]+({_NUM})\s*$")
+MD_LINE_RX = re.compile(rf"^[ \t]*({_NUM})[ \t]*,[ \t]*({_NUM})[ \t]*,[ \t]*({_NUM})\s*$")
 
-    def __init__(self) -> None:
+
+def parse_row_fast(line: str, rsl: bool) -> tuple[str, list[float | None] | None]:
+    m = (RSL_LINE_RX if rsl else MD_LINE_RX).match(line)
+    if m is None:
+        return parse_data_row(line, 5 if rsl else 3, None if rsl else ",")
+    vals = [float(g) for g in m.groups()]
+    if all(math.isfinite(v) for v in vals):
+        return "ok", vals
+    return "nonfinite", [v if math.isfinite(v) else None for v in vals]  # type: ignore[misc]
+
+
+@dataclass
+class DemGrid:
+    """ESRI ASCII header of the DEM (--dem): coordinates map to cell indices."""
+    ncols: int
+    nrows: int
+    xll: float
+    yll: float
+    cellsize: float
+    tol: float
+
+    def new_bits(self) -> bytearray:
+        return bytearray((self.ncols * self.nrows + 7) // 8)
+
+
+def read_dem_grid(path: Path, tol: float) -> DemGrid:
+    hdr: dict[str, float] = {}
+    with open(path, encoding="ascii", errors="replace") as fh:
+        for _ in range(6):
+            parts = fh.readline().split()
+            if len(parts) < 2 or parts[0].lower() not in ("ncols", "nrows", "xllcorner", "yllcorner", "xllcenter", "yllcenter", "cellsize", "nodata_value"):
+                break
+            hdr[parts[0].lower()] = float(parts[1])
+    if not {"ncols", "nrows", "cellsize"} <= hdr.keys():
+        raise ValueError(f"{path}: not an ESRI ASCII grid header")
+    cs = hdr["cellsize"]
+    xll = hdr["xllcorner"] if "xllcorner" in hdr else hdr["xllcenter"] - cs / 2 if "xllcenter" in hdr else None
+    yll = hdr["yllcorner"] if "yllcorner" in hdr else hdr["yllcenter"] - cs / 2 if "yllcenter" in hdr else None
+    if xll is None or yll is None:
+        raise ValueError(f"{path}: header has no lower-left corner or centre")
+    return DemGrid(int(hdr["ncols"]), int(hdr["nrows"]), xll, yll, cs, tol)
+
+
+def _popcount(b: bytes) -> int:
+    return bin(int.from_bytes(b, "little")).count("1")
+
+
+def _cells_not_in(a: bytearray, b: bytearray) -> int:
+    return bin(int.from_bytes(a, "little") & ~int.from_bytes(b, "little")).count("1")
+
+
+class _Side:
+    """Per-file statistics of one side (A or B) of a comparison.
+
+    Without a DEM grid: exact coordinate set (16 bytes per cell). With a DEM
+    grid (--dem): one bit per DEM cell plus a SHA-256 of the ordered cell
+    stream; memory is bounded by the grid, not by the number of rows."""
+
+    def __init__(self, grid: DemGrid | None = None) -> None:
         self.rows = 0
         self.malformed = 0
         self.nonfinite = 0
         self.negative = 0
         self.duplicates = 0
+        self.off_grid = 0
+        self.outside = 0
         self.first_bad: list[str] = []
+        self.grid = grid
         # Exact coordinate keys (IEEE-754 bytes of x and y): no hash collisions.
-        self.seen: set[bytes] = set()
+        self.seen: set[bytes] | None = set() if grid is None else None
         self.ref: set[bytes] | None = None
         self.not_in_ref = 0
+        self.bits = grid.new_bits() if grid else None
+        self._hash = hashlib.sha256() if grid else None
+        self._buf = array("q")
+        self.stream_sha256 = ""
 
     def note(self, msg: str) -> None:
         if len(self.first_bad) < 3:
             self.first_bad.append(msg)
 
+    def _h(self, v: int) -> None:
+        self._buf.append(v)
+        if len(self._buf) >= 65536:
+            self._hash.update(self._buf.tobytes())  # type: ignore[union-attr]
+            self._buf = array("q")
+
+    def finish(self) -> None:
+        if self._hash is not None:
+            self._hash.update(self._buf.tobytes())
+            self.stream_sha256 = self._hash.hexdigest()
+
     def add(self, line_no: int, line: str, nfields: int, sep: str | None, neg_tol: float) -> list[float] | None:
+        return self.record(line_no, *parse_row_fast(line, nfields == 5), neg_tol)
+
+    def record(self, line_no: int, st: str, vals: list[float | None] | None, neg_tol: float) -> list[float] | None:
         self.rows += 1
-        st, vals = parse_data_row(line, nfields, sep)
         if st == "malformed":
             self.malformed += 1
             self.note(f"line {line_no} malformed")
+            if self.grid:
+                self._h(-1)
             return None
         assert vals is not None
         if st == "nonfinite":
             self.nonfinite += 1
             self.note(f"line {line_no} non-finite")
-        if vals[0] is not None and vals[1] is not None:
-            key = struct.pack("<dd", vals[0] + 0.0, vals[1] + 0.0)  # +0.0 folds -0.0 into 0.0
-            if key in self.seen:
-                self.duplicates += 1
-                self.note(f"line {line_no} duplicate coordinates")
+        x, y = vals[0], vals[1]
+        if x is not None and y is not None:
+            g = self.grid
+            if g is None:
+                key = struct.pack("<dd", x + 0.0, y + 0.0)  # +0.0 folds -0.0 into 0.0
+                if key in self.seen:  # type: ignore[operator]
+                    self.duplicates += 1
+                    self.note(f"line {line_no} duplicate coordinates")
+                else:
+                    self.seen.add(key)  # type: ignore[union-attr]
+                    if self.ref is not None and key not in self.ref:
+                        self.not_in_ref += 1
             else:
-                self.seen.add(key)
-                if self.ref is not None and key not in self.ref:
-                    self.not_in_ref += 1
+                fc = (x - g.xll) / g.cellsize - 0.5
+                fr = (y - g.yll) / g.cellsize - 0.5
+                c, r = round(fc), round(fr)
+                if not (0 <= c < g.ncols and 0 <= r < g.nrows):
+                    self.outside += 1
+                    self.note(f"line {line_no} outside the DEM extent")
+                    self._h(-3)
+                elif abs(fc - c) * g.cellsize > g.tol or abs(fr - r) * g.cellsize > g.tol:
+                    self.off_grid += 1
+                    self.note(f"line {line_no} not on a DEM cell centre")
+                    self._h(-4)
+                else:
+                    cell = r * g.ncols + c
+                    i, m = cell >> 3, 1 << (cell & 7)
+                    if self.bits[i] & m:  # type: ignore[index]
+                        self.duplicates += 1
+                        self.note(f"line {line_no} duplicate coordinates")
+                    else:
+                        self.bits[i] |= m  # type: ignore[index]
+                    self._h(cell)
+        elif self.grid:
+            self._h(-2)
         if vals[2] is not None and vals[2] < -neg_tol:
             self.negative += 1
             self.note(f"line {line_no} depth {vals[2]} < -{neg_tol}")
         return vals if st == "ok" else None  # type: ignore[return-value]
 
 
+def files_identical(a: Path, b: Path, chunk: int = 1 << 20) -> bool:
+    """Byte-for-byte comparison, stopping at the first differing chunk."""
+    try:
+        if a.stat().st_size != b.stat().st_size:
+            return False
+        with open(a, "rb") as fa, open(b, "rb") as fb:
+            while True:
+                ca, cb = fa.read(chunk), fb.read(chunk)
+                if ca != cb:
+                    return False
+                if not ca:
+                    return True
+    except OSError:
+        return False
+
+
 def compare_table_files(a: Path, b: Path, *, kind: str, expected_time: float | None, minutes_a: str | None,
                         minutes_b: str | None, tol_depth: float, tol_vel: float, neg_tol: float,
-                        expected_cells: int | None, ref_a: tuple[str, set[bytes]] | None = None,
-                        ref_b: tuple[str, set[bytes]] | None = None) -> dict:
+                        expected_cells: int | None, ref_a: tuple | None = None,
+                        ref_b: tuple | None = None, grid: DemGrid | None = None) -> dict:
     """Stream two RSL (kind='rsl') or max-depth (kind='max_depth') files row by
     row. Never raises on malformed content: every problem becomes a reason.
-    ref_a/ref_b = (label, coordinate set) of the reference output of the same
-    directory (its first RSL file): this file's coordinate set must equal it.
-    The returned '_seen_a'/'_seen_b' are this file's coordinate sets."""
+
+    ref_a/ref_b describe the reference output of the same directory (its
+    first RSL file): (label, coordinate set) without a grid, (label, cell
+    bits, ordered-stream SHA-256) with a grid. This file's coordinate set must
+    equal it. The returned '_ref_a'/'_ref_b' describe this file in the same
+    form. Lines that are identical in A and B are parsed once; a byte-identical
+    pair is read and validated once and its numeric comparison is skipped."""
     rsl = kind == "rsl"
-    nfields, sep = (5, None) if rsl else (3, ",")
     res: dict[str, Any] = {"kind": kind, "file_a": a.name, "file_b": b.name, "expected_time_s": expected_time,
-                           "coordinate_mismatches": 0, "max_abs_diff_depth": 0.0}
+                           "coordinate_mismatches": 0, "max_abs_diff_depth": 0.0,
+                           "coordinate_check": "dem_cell_bits" if grid else "exact_coordinate_set"}
     if rsl:
         res.update(max_abs_diff_vx=0.0, max_abs_diff_vy=0.0)
     n_compared = 0
     reasons: list[str] = []
-    sa, sb = _Side(), _Side()
-    sa.ref = ref_a[1] if ref_a else None
-    sb.ref = ref_b[1] if ref_b else None
+    sa, sb = _Side(grid), _Side(grid)
+    if grid is None:
+        sa.ref = ref_a[1] if ref_a else None
+        sb.ref = ref_b[1] if ref_b else None
+    identical = files_identical(a, b)
+    res["byte_identical"] = identical
+    cols = (("depth", 2), ("vx", 3), ("vy", 4)) if rsl else (("depth", 2),)
     try:
         with open(a, encoding="utf-8", errors="replace", newline=None) as fa, \
-                open(b, encoding="utf-8", errors="replace", newline=None) as fb:
-            ha, hb = fa.readline().strip(), fb.readline().strip()
+                open(b if not identical else a, encoding="utf-8", errors="replace", newline=None) as fb:
+            ha = fa.readline().strip()
+            hb = ha if identical else fb.readline().strip()
             for side, h, mins in (("a", ha, minutes_a), ("b", hb, minutes_b)):
                 if rsl:
                     m = RSL_HEADER_RX.match(h)
@@ -1087,22 +1224,29 @@ def compare_table_files(a: Path, b: Path, *, kind: str, expected_time: float | N
                     reasons.append(f"{side}: max-depth header unexpected ({h[:60]!r})")
             if not rsl and ha != hb:
                 reasons.append("max-depth headers differ")
-            ia, ib = _data_lines(fa), _data_lines(fb)
+            ia = _data_lines(fa)
+            ib = ia if identical else _data_lines(fb)
             sentinel = (0, None)
             while True:
                 na, la = next(ia, sentinel)
-                nb, lb = next(ib, sentinel)
+                nb, lb = (na, la) if identical else next(ib, sentinel)
                 if la is None and lb is None:
                     break
-                va = sa.add(na, la, nfields, sep, neg_tol) if la is not None else None
-                vb = sb.add(nb, lb, nfields, sep, neg_tol) if lb is not None else None
+                if la is not None and la == lb:
+                    st, vals = parse_row_fast(la, rsl)
+                    va = sa.record(na, st, vals, neg_tol)
+                    vb = sb.record(nb, st, vals, neg_tol)
+                    if va is not None and vb is not None:
+                        n_compared += 1  # identical text: coordinates equal, differences zero
+                    continue
+                va = sa.record(na, *parse_row_fast(la, rsl), neg_tol) if la is not None else None
+                vb = sb.record(nb, *parse_row_fast(lb, rsl), neg_tol) if lb is not None else None
                 if va is None or vb is None:
                     continue
                 if va[0] != vb[0] or va[1] != vb[1]:
                     res["coordinate_mismatches"] += 1
                     continue
                 n_compared += 1
-                cols = (("depth", 2), ("vx", 3), ("vy", 4)) if rsl else (("depth", 2),)
                 for col, i in cols:
                     d = abs(va[i] - vb[i])
                     key = f"max_abs_diff_{col}"
@@ -1110,12 +1254,15 @@ def compare_table_files(a: Path, b: Path, *, kind: str, expected_time: float | N
                         res[key] = d
     except OSError as exc:
         reasons.append(f"read error: {exc}")
-    for side, s in (("a", sa), ("b", sb)):
+    for side, s, ref in (("a", sa, ref_a), ("b", sb, ref_b)):
+        s.finish()
         res[f"rows_{side}"] = s.rows
         res[f"malformed_rows_{side}"] = s.malformed
         res[f"nonfinite_rows_{side}"] = s.nonfinite
         res[f"negative_depth_rows_{side}"] = s.negative
         res[f"duplicate_coordinates_{side}"] = s.duplicates
+        res[f"off_grid_rows_{side}"] = s.off_grid if grid else None
+        res[f"outside_extent_rows_{side}"] = s.outside if grid else None
         if s.rows == 0:
             reasons.append(f"{side}: no data rows")
         if s.malformed:
@@ -1126,15 +1273,26 @@ def compare_table_files(a: Path, b: Path, *, kind: str, expected_time: float | N
             reasons.append(f"{side}: {s.negative} row(s) with depth < -{neg_tol}")
         if s.duplicates:
             reasons.append(f"{side}: {s.duplicates} duplicate coordinate pair(s)")
+        if s.outside:
+            reasons.append(f"{side}: {s.outside} row(s) outside the DEM extent")
+        if s.off_grid:
+            reasons.append(f"{side}: {s.off_grid} row(s) not on a DEM cell centre")
         if expected_cells is not None and s.rows != expected_cells:
             reasons.append(f"{side}: {s.rows} rows, expected {expected_cells} cells")
-        ref = ref_a if side == "a" else ref_b
         if ref is not None:
             res[f"coordinate_set_reference_{side}"] = ref[0]
-            res[f"coordinates_not_in_reference_{side}"] = s.not_in_ref
-            if s.not_in_ref or len(s.seen) != len(ref[1]):
+            if grid is None:
+                not_in, n_self, n_ref = s.not_in_ref, len(s.seen), len(ref[1])  # type: ignore[arg-type]
+            elif s.stream_sha256 == ref[2]:
+                not_in = 0
+                n_self = n_ref = 0
+            else:
+                not_in, n_self, n_ref = _cells_not_in(s.bits, ref[1]), _popcount(s.bits), _popcount(ref[1])  # type: ignore[arg-type]
+            res[f"coordinates_not_in_reference_{side}"] = not_in
+            if not_in or n_self != n_ref:
                 reasons.append(f"{side}: coordinate set differs from {ref[0]} of the same directory "
-                               f"({s.not_in_ref} coordinate(s) not in {ref[0]}; {len(s.seen)} vs {len(ref[1])} unique)")
+                               f"({not_in} coordinate(s) not in {ref[0]}; {n_self} vs {n_ref} unique)")
+        res[f"_ref_{side}"] = (s.seen,) if grid is None else (s.bits, s.stream_sha256)
     if sa.rows != sb.rows:
         reasons.append(f"row counts differ (a {sa.rows}, b {sb.rows})")
     if res["coordinate_mismatches"]:
@@ -1151,7 +1309,6 @@ def compare_table_files(a: Path, b: Path, *, kind: str, expected_time: float | N
                 res[f"max_abs_diff_{col}"] = None
     res["reasons"] = reasons[:MAX_REASONS] + ([f"... {len(reasons) - MAX_REASONS} more"] if len(reasons) > MAX_REASONS else [])
     res["status"] = "different" if reasons else "equal_within_tolerance"
-    res["_seen_a"], res["_seen_b"] = sa.seen, sb.seen
     return res
 
 
@@ -1209,7 +1366,8 @@ def expected_from_args(runtime: float | None, frequency: float | None,
 def compare_outputs(dir_a: Path, dir_b: Path, *, expected: list[tuple[int, float]] | None,
                     expected_cells: int | None = None, abs_tol_depth: float = 0.0, abs_tol_velocity: float = 0.0,
                     neg_depth_tol: float = 0.0, prefix_a: str | None = None, prefix_b: str | None = None,
-                    out_csv: Path | None = None, not_verified_reason: str = "", no_max_depth: bool = False) -> int:
+                    out_csv: Path | None = None, not_verified_reason: str = "", no_max_depth: bool = False,
+                    grid: DemGrid | None = None) -> int:
     """Return 0 (EQUAL), 1 (DIFFERENT) or 2 (NOT_VERIFIED: expected outputs unknown).
     The max-depth file is required in both directories unless no_max_depth;
     it is compared whenever either directory has one."""
@@ -1223,15 +1381,15 @@ def compare_outputs(dir_a: Path, dir_b: Path, *, expected: list[tuple[int, float
     rsl_rows: list[int] = []
     # Coordinate-set reference per directory: its first compared RSL file (T0
     # when present). Every later output and the max-depth file must match it.
-    refs: dict[str, tuple[str, set[bytes]] | None] = {"a": None, "b": None}
+    refs: dict[str, tuple | None] = {"a": None, "b": None}
 
     def run_compare(fa_: Path, fb_: Path, label: str, **kw: Any) -> dict:
         r_ = compare_table_files(fa_, fb_, tol_depth=abs_tol_depth, tol_vel=abs_tol_velocity, neg_tol=neg_depth_tol,
-                                 expected_cells=expected_cells, ref_a=refs["a"], ref_b=refs["b"], **kw)
+                                 expected_cells=expected_cells, ref_a=refs["a"], ref_b=refs["b"], grid=grid, **kw)
         for side in ("a", "b"):
-            seen = r_.pop(f"_seen_{side}")
+            mine = r_.pop(f"_ref_{side}")
             if refs[side] is None and label != "max_depth":
-                refs[side] = (label, seen)
+                refs[side] = (label,) + mine
         return r_
 
     for k in indices:
@@ -1357,6 +1515,11 @@ def main(argv: list[str] | None = None) -> int:
     c.add_argument("--no-max-depth", action="store_true",
                    help="do not require R{r}_C{c}_max_depth.csv (runs with CreateMaxDepthFile false); "
                         "a max-depth file present in either directory is still compared")
+    c.add_argument("--dem", type=Path, help="DEM (ESRI ASCII) of the runs: duplicate and coordinate-set checks use one bit per "
+                   "DEM cell and an ordered-stream hash (bounded memory, for Boulder-scale outputs); without it the exact "
+                   "coordinate sets are kept in memory")
+    c.add_argument("--cell-centre-tol", type=float, default=0.001,
+                   help="with --dem: maximum distance (m) of a coordinate from its DEM cell centre (default 0.001)")
     c.add_argument("--prefix-a", help="select one run in dir A, e.g. R1_C1 (needed if A holds several runs)")
     c.add_argument("--prefix-b", help="select one run in dir B, e.g. R2_C1")
     c.add_argument("--out-csv", type=Path)
@@ -1404,6 +1567,14 @@ def main(argv: list[str] | None = None) -> int:
             ap.error("--expected-cells must be >= 1")
         if why.startswith("error:"):
             ap.error(why[6:].strip())
+        grid = None
+        if args.dem is not None:
+            if not math.isfinite(args.cell_centre_tol) or args.cell_centre_tol <= 0:
+                ap.error("--cell-centre-tol must be a finite number > 0")
+            try:
+                grid = read_dem_grid(args.dem, args.cell_centre_tol)
+            except (OSError, ValueError) as exc:
+                ap.error(f"--dem: {exc}")
         try:
             same_dir = os.path.samefile(args.dir_a, args.dir_b)
         except OSError:
@@ -1416,7 +1587,7 @@ def main(argv: list[str] | None = None) -> int:
             abs_tol_depth=args.abs_tol if args.abs_tol_depth is None else args.abs_tol_depth,
             abs_tol_velocity=args.abs_tol if args.abs_tol_velocity is None else args.abs_tol_velocity,
             neg_depth_tol=args.neg_depth_tol, prefix_a=args.prefix_a, prefix_b=args.prefix_b,
-            out_csv=args.out_csv, not_verified_reason=why, no_max_depth=args.no_max_depth)
+            out_csv=args.out_csv, not_verified_reason=why, no_max_depth=args.no_max_depth, grid=grid)
     return 2
 
 
