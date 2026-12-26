@@ -44,8 +44,12 @@
                 1 at least one run failed, was incomplete, was not run or was
                   blocked by existing unverified outputs (with -ValidateOnly:
                   pre-flight passed but at least one run would be blocked);
-                2 manifest, pre-flight or lock error (nothing launched);
-                3 interrupted.
+                2 manifest, pre-flight or lock error (nothing launched), or an
+                  unexpected runner error (session status runner_error);
+                3 interrupted;
+                4 runner error and the CityCAT child process could not be
+                  confirmed as exited: the working-directory lock is kept
+                  (child PID recorded in the lock file and session metadata).
 #>
 [CmdletBinding()]
 param(
@@ -68,6 +72,13 @@ if (-not $script:IsWin) {
 $script:EventLog = $null
 $script:LockStream = $null
 $script:Interrupted = $false
+$script:ActiveChild = $null      # launched CityCAT process until its exit is confirmed
+$script:ExecPlan = $null         # execution_plan.json content (EX-CR04)
+$script:ExecPlanPath = $null
+# Test hook (fault injection for the test suite only; ignored unless set):
+#   exception_after_launch          throw inside the monitoring loop
+#   exception_after_launch_no_kill  same, and do not kill the child
+$script:TestFault = [string][System.Environment]::GetEnvironmentVariable('CITYCAT_RUNNER_TEST_FAULT')
 
 # ---------------------------------------------------------------------------
 # CSV schemas (fixed column order; every row has every column)
@@ -108,6 +119,9 @@ $script:ValidationColumns = @(
     'malformed_rows', 'nonfinite_rows', 'negative_depth_rows', 'outside_extent_rows', 'off_grid_rows',
     'duplicate_coordinate_rows', 'first_problem_line', 'coordinate_sha256', 'coordinates_match_reference',
     'active_cells_ok', 'validation_s', 'validation_level', 'valid', 'errors'
+)
+$script:ObservationEventColumns = @(
+    'session_id', 'run_id', 'event', 'file_name', 'utc', 'elapsed_s', 'size_bytes', 'poll_interval_s'
 )
 $script:ObservationColumns = @(
     'session_id', 'run_id', 'file_name', 'first_seen_utc', 'first_seen_elapsed_s',
@@ -174,12 +188,76 @@ function Add-CsvRow {
     [System.IO.File]::AppendAllText($Path, ($cells -join ',') + "`r`n", $script:Utf8NoBom)
 }
 
+function ConvertTo-JsonReady {
+    <# Deep copy for ConvertTo-Json: every DateTime becomes an ISO 8601
+       round-trip string (Windows PowerShell 5.1 would write \/Date(...)\/),
+       NaN and infinities become null. #>
+    param($Value, [int]$Depth = 0)
+    if ($null -eq $Value) { return $null }
+    if ($Value -is [datetime]) { return $Value.ToString('o', $script:Inv) }
+    if ($Value -is [System.DateTimeOffset]) { return $Value.ToString('o', $script:Inv) }
+    if ($Value -is [double] -or $Value -is [single]) {
+        if ([double]::IsNaN([double]$Value) -or [double]::IsInfinity([double]$Value)) { return $null }
+        return $Value
+    }
+    if ($Value -is [string] -or $Value -is [System.ValueType]) { return $Value }
+    if ($Depth -ge 16) { return [string]$Value }
+    if ($Value -is [System.Collections.IDictionary]) {
+        $o = [ordered]@{}
+        foreach ($k in @($Value.Keys)) { $o[[string]$k] = ConvertTo-JsonReady $Value[$k] ($Depth + 1) }
+        return $o
+    }
+    if ($Value -is [System.Management.Automation.PSCustomObject]) {
+        $o = [ordered]@{}
+        foreach ($pr in $Value.PSObject.Properties) { $o[$pr.Name] = ConvertTo-JsonReady $pr.Value ($Depth + 1) }
+        return $o
+    }
+    if ($Value -is [System.Collections.IEnumerable]) {
+        $list = New-Object System.Collections.ArrayList
+        foreach ($item in $Value) { [void]$list.Add((ConvertTo-JsonReady $item ($Depth + 1))) }
+        return , $list.ToArray()
+    }
+    return [string]$Value
+}
+
 function Write-JsonFile {
+    <# Atomic: written to a temporary file, then swapped in with
+       File.Replace (ReplaceFile on NTFS), so a reader or a crash never sees
+       a half-written file. #>
     param([string]$Path, $Object)
-    $json = $Object | ConvertTo-Json -Depth 12
+    $json = ConvertTo-Json -InputObject (ConvertTo-JsonReady $Object) -Depth 16
     $tmp = $Path + '.tmp'
     [System.IO.File]::WriteAllText($tmp, $json, $script:Utf8NoBom)
+    # A reader holding the file open (e.g. a monitoring script) can make the
+    # replace fail on Windows: retry briefly before falling back.
+    for ($i = 0; $i -lt 40; $i++) {
+        try {
+            if ([System.IO.File]::Exists($Path)) { [System.IO.File]::Replace($tmp, $Path, [NullString]::Value) }
+            else { [System.IO.File]::Move($tmp, $Path) }
+            return
+        } catch [System.IO.IOException] {
+            Start-Sleep -Milliseconds 50
+        } catch [System.UnauthorizedAccessException] {
+            Start-Sleep -Milliseconds 50
+        }
+    }
     Move-Item -LiteralPath $tmp -Destination $Path -Force
+}
+
+function Set-PlanRunStatus {
+    <# Records a status transition of one run in execution_plan.json
+       (pending -> launching -> running -> final status). #>
+    param([string]$RunId, [string]$Status, [string]$Message = '', $Extra = $null)
+    if ($null -eq $script:ExecPlan) { return }
+    foreach ($r in $script:ExecPlan.runs) {
+        if ($r.run_id -ne $RunId) { continue }
+        $r.status = $Status
+        $r.status_history += [ordered]@{ status = $Status; utc = (Get-Date).ToUniversalTime().ToString('o') }
+        if ($Message) { $r.message = $Message }
+        if ($Extra) { foreach ($k in $Extra.Keys) { $r[$k] = $Extra[$k] } }
+    }
+    $script:ExecPlan.updated_utc = (Get-Date).ToUniversalTime().ToString('o')
+    Write-JsonFile $script:ExecPlanPath $script:ExecPlan
 }
 
 function Write-RunnerEvent {
@@ -952,6 +1030,11 @@ function Enter-DirectoryLock {
     if ($fs.Length -gt 0) {
         $sr = New-Object System.IO.StreamReader($fs, $script:Utf8NoBom, $false, 4096, $true)
         $previous = $sr.ReadToEnd(); $sr.Dispose()
+        $alive = Test-RecordedChildAlive $previous
+        if ($null -ne $alive) {
+            $fs.Dispose()
+            throw "Working directory is locked: CityCAT process PID $alive started by an earlier runner session is still running (${path}: $($previous -replace "`r`n", ' ')). Wait for it to finish or stop it, then retry."
+        }
     }
     $fs.SetLength(0)
     $text = "session_id=$($Ctx.SessionId)`r`nhost=$([System.Environment]::MachineName)`r`npid=$PID`r`nstarted_utc=$((Get-Date).ToUniversalTime().ToString('o'))`r`n"
@@ -959,6 +1042,39 @@ function Enter-DirectoryLock {
     $fs.Write($bytes, 0, $bytes.Length); $fs.Flush()
     $script:LockStream = $fs
     return $previous
+}
+
+function Update-LockChild {
+    <# Adds the running child to the lock file, so that a later runner can
+       tell whether a CityCAT process of this session is still alive. #>
+    param($Ctx, $Process, [string]$RunId)
+    if (-not $script:LockStream) { return }
+    $st = ''
+    try { $st = $Process.StartTime.ToUniversalTime().ToString('o') } catch { }
+    $text = "session_id=$($Ctx.SessionId)`r`nhost=$([System.Environment]::MachineName)`r`npid=$PID`r`nchild_pid=$($Process.Id)`r`nchild_start_utc=$st`r`nchild_run_id=$RunId`r`n"
+    $bytes = $script:Utf8NoBom.GetBytes($text)
+    $script:LockStream.SetLength(0)
+    $script:LockStream.Write($bytes, 0, $bytes.Length); $script:LockStream.Flush()
+}
+
+function Test-RecordedChildAlive {
+    <# Lock-file text -> PID of a recorded CityCAT child that is still
+       running (same PID and start time), else $null. #>
+    param([string]$Text)
+    if (-not $Text) { return $null }
+    $m = [regex]::Match($Text, 'child_pid=(\d+)')
+    if (-not $m.Success) { return $null }
+    $cpid = [int]$m.Groups[1].Value
+    $p = Get-Process -Id $cpid -ErrorAction SilentlyContinue
+    if ($null -eq $p) { return $null }
+    $ms = [regex]::Match($Text, 'child_start_utc=(\S+)')
+    if ($ms.Success) {
+        $rec = [datetime]::MinValue
+        if ([datetime]::TryParse($ms.Groups[1].Value, $script:Inv, [System.Globalization.DateTimeStyles]::RoundtripKind, [ref]$rec)) {
+            try { if ([math]::Abs(($p.StartTime.ToUniversalTime() - $rec.ToUniversalTime()).TotalSeconds) -gt 2) { return $null } } catch { }
+        }
+    }
+    return $cpid
 }
 
 function Exit-DirectoryLock {
@@ -974,17 +1090,29 @@ function Exit-DirectoryLock {
 # Output observation during the run (estimates, labelled as such)
 # ---------------------------------------------------------------------------
 function Update-OutputObservations {
-    param($Obs, $Dirs, [int]$R, [int]$C, [double]$Elapsed)
+    <# Polls the output folders. Every first sighting and size change is
+       appended at once to output_observation_events.csv, so the observations
+       survive a hard kill of the runner; output_observations.csv (one row
+       per file) is written after the run. #>
+    param($Obs, $Dirs, [int]$R, [int]$C, [double]$Elapsed, $Ctx = $null, [string]$RunId = '')
     $nowUtc = (Get-Date).ToUniversalTime()
     foreach ($d in $Dirs) {
         if (-not (Test-Path -LiteralPath $d -PathType Container)) { continue }
         foreach ($f in [System.IO.Directory]::GetFiles($d, ('R{0}_C{1}_*' -f $R, $C))) {
             $name = [System.IO.Path]::GetFileName($f)
             $size = (New-Object System.IO.FileInfo($f)).Length
+            $ev = $null
             if (-not $Obs.ContainsKey($name)) {
                 $Obs[$name] = @{ first_seen_utc = $nowUtc; first_seen_elapsed_s = $Elapsed; last_size_change_utc = $nowUtc; last_size_change_elapsed_s = $Elapsed; size = $size }
+                $ev = 'first_seen'
             } elseif ($Obs[$name].size -ne $size) {
                 $Obs[$name].size = $size; $Obs[$name].last_size_change_utc = $nowUtc; $Obs[$name].last_size_change_elapsed_s = $Elapsed
+                $ev = 'size_changed'
+            }
+            if ($ev -and $Ctx) {
+                Add-CsvRow $Ctx.ObservationEventCsv $script:ObservationEventColumns ([ordered]@{
+                    session_id = $Ctx.SessionId; run_id = $RunId; event = $ev; file_name = $name; utc = $nowUtc.ToString('o')
+                    elapsed_s = $Elapsed; size_bytes = $size; poll_interval_s = $Ctx.PollInterval })
             }
         }
     }
@@ -1077,6 +1205,7 @@ function Complete-Run {
             inputs_sha256 = $Ctx.InputSetSha; validation_level = $Ctx.ValidationLevel; hydro_qc_status = $Row.hydro_qc_status
             output_file_count = $files.Count; output_fingerprint = (Get-OutputFingerprint $files) })
     }
+    Set-PlanRunStatus $Run.run_id $Row.run_status ([string]$Row.message)
     Write-RunnerEvent ("{0}: {1} (exit={2}, wall={3}s, outputs {4}/{5})" -f $Run.run_id, $Row.run_status, (Format-Value $Row.exit_code), (Format-Value $Row.wall_clock_s), (Format-Value $Row.valid_outputs), (Format-Value $Row.expected_outputs))
 }
 
@@ -1526,6 +1655,7 @@ function Invoke-CityCatRun {
     try {
         $meta.status = 'launching'
         Write-JsonFile $meta.metadata_path $meta
+        Set-PlanRunStatus $Run.run_id 'launching'
         Write-RunnerEvent "$($Run.run_id): launching $($row.command_line)"
         $launchLocal = Get-Date
         $launchUtc = $launchLocal.ToUniversalTime()
@@ -1540,6 +1670,7 @@ function Invoke-CityCatRun {
             }
             $proc = Start-Process @sp
             $null = $proc.Handle   # caches the handle so ExitCode is available (Windows PowerShell 5.1)
+            $script:ActiveChild = $proc
         } catch {
             $launchFailed = $true
             $launchError = $_.Exception.Message
@@ -1551,13 +1682,15 @@ function Invoke-CityCatRun {
             $meta.utc_offset_minutes_at_launch = Get-UtcOffsetMinutes $launchLocal
             try { $meta.process_start_time_local = $proc.StartTime.ToString('o') } catch { $meta.process_start_time_local = $null }
             Write-JsonFile $meta.metadata_path $meta
+            Set-PlanRunStatus $Run.run_id 'running' '' @{ child_pid = $proc.Id }
+            Update-LockChild $Ctx $proc $Run.run_id
 
             $nextSample = 0.0; $nextPoll = 0.0
             $maxRt = $null
             if ($null -ne $Run.max_runtime_s) { $maxRt = [double]$Run.max_runtime_s }
             while ($true) {
                 $el = $sw.Elapsed.TotalSeconds
-                if ($el -ge $nextPoll) { Update-OutputObservations $obs $obsDirs $Run.rainfall_id $Run.config_id $el; $nextPoll += $Ctx.PollInterval }
+                if ($el -ge $nextPoll) { Update-OutputObservations $obs $obsDirs $Run.rainfall_id $Run.config_id $el $Ctx $Run.run_id; $nextPoll += $Ctx.PollInterval }
                 if ($el -ge $nextSample -and -not $proc.HasExited) {
                     $res = & $recordSample ''
                     $s = $res[0]; $fr = $res[1]
@@ -1571,6 +1704,7 @@ function Invoke-CityCatRun {
                     while ($nextSample -le $el) { $nextSample += $Ctx.MonitorInterval }
                 }
                 if ($proc.HasExited) { break }
+                if ($script:TestFault -like 'exception_after_launch*' -and $el -ge 0.5) { throw "injected test fault ($($script:TestFault))" }
                 if ($null -ne $maxRt -and $el -ge $maxRt) {
                     Write-RunnerEvent "$($Run.run_id): max_runtime_seconds $maxRt reached, terminating PID $($proc.Id)" 'WARN'
                     $timedOut = $true
@@ -1581,6 +1715,7 @@ function Invoke-CityCatRun {
                 [void]$proc.WaitForExit($waitMs)
             }
             $proc.WaitForExit()
+            if ($proc.HasExited) { $script:ActiveChild = $null }
         }
         $sw.Stop()
         $endLocal = Get-Date; $endUtc = $endLocal.ToUniversalTime()
@@ -1593,9 +1728,14 @@ function Invoke-CityCatRun {
             if ($sw.IsRunning) { $sw.Stop() }
             $endLocal = Get-Date; $endUtc = $endLocal.ToUniversalTime()
             if ($proc -and -not $proc.HasExited) {
-                Write-RunnerEvent "$($Run.run_id): runner stopped before CityCAT exited, terminating PID $($proc.Id)" 'WARN'
-                try { $proc.Kill(); [void]$proc.WaitForExit(10000) } catch { }
+                if ($script:TestFault -eq 'exception_after_launch_no_kill') {
+                    Write-RunnerEvent "$($Run.run_id): test fault: child PID $($proc.Id) deliberately not terminated" 'WARN'
+                } else {
+                    Write-RunnerEvent "$($Run.run_id): runner stopped before CityCAT exited, terminating PID $($proc.Id)" 'WARN'
+                    try { $proc.Kill(); [void]$proc.WaitForExit(10000) } catch { }
+                }
             }
+            if ($proc) { try { if ($proc.HasExited) { $script:ActiveChild = $null } } catch { } }
             if (-not $runnerError) { $script:Interrupted = $true }
         }
         $row.launch_local = $launchLocal; $row.launch_utc = $launchUtc; $row.end_local = $endLocal; $row.end_utc = $endUtc
@@ -1666,7 +1806,7 @@ function Invoke-CityCatRun {
 
         if (-not $launchFailed) {
             # Poll once more so files finished at exit are observed.
-            Update-OutputObservations $obs $obsDirs $Run.rainfall_id $Run.config_id $sw.Elapsed.TotalSeconds
+            Update-OutputObservations $obs $obsDirs $Run.rainfall_id $Run.config_id $sw.Elapsed.TotalSeconds $Ctx $Run.run_id
             foreach ($name in ($obs.Keys | Sort-Object)) {
                 $o = $obs[$name]
                 Add-CsvRow $Ctx.ObservationCsv $script:ObservationColumns ([ordered]@{
@@ -1891,6 +2031,9 @@ function Invoke-Main {
         InventoryCsv = [System.IO.Path]::Combine($sessionDir, 'output_inventory.csv')
         ValidationCsv = [System.IO.Path]::Combine($sessionDir, 'rsl_validation.csv')
         ObservationCsv = [System.IO.Path]::Combine($sessionDir, 'output_observations.csv')
+        ObservationEventCsv = [System.IO.Path]::Combine($sessionDir, 'output_observation_events.csv')
+        ExecutionPlanPath = [System.IO.Path]::Combine($sessionDir, 'execution_plan.json')
+        ChildExitWaitSeconds = [double](Get-Prop $M 'child_exit_wait_seconds' 30)
         RegistryCsv = [System.IO.Path]::Combine($logRoot, 'run_registry.csv')
         ExePath = Resolve-FullPath $exeRaw $workDir; ExeSha = $null
         Launcher = $null; LauncherArgs = @(@(Get-Prop $M 'launcher_args' @()) | ForEach-Object { [string]$_ })
@@ -2180,6 +2323,25 @@ function Invoke-Main {
         }
 
         # ---------------- execution ----------------
+        # execution_plan.json: every requested run with command line, expected
+        # outputs and input hashes, status 'pending', written before the first
+        # launch and updated atomically at each transition.
+        $script:ExecPlanPath = $ctx.ExecutionPlanPath
+        $script:ExecPlan = [ordered]@{
+            session_id = $sessionId; experiment_id = $expId; created_utc = (Get-Date).ToUniversalTime().ToString('o'); updated_utc = $null
+            runner_version = $script:RunnerVersion; executable_sha256 = $ctx.ExeSha; inputs_sha256 = $ctx.InputSetSha
+            mesh_inputs = $ctx.MeshInputState
+            runs = @($runs | ForEach-Object {
+                    $pl = $plans[$_.run_id]
+                    [ordered]@{ run_id = $_.run_id; rainfall_id = $_.rainfall_id; config_id = $_.config_id; mesh_mode = $_.mesh_mode
+                        command_line = $pl.command_line; expected_outputs = @($pl.expected).Count
+                        expected_output_times_s = @(@($pl.expected) | ForEach-Object { $_.time_s })
+                        config_sha256 = (Get-Prop $pl 'config_sha256'); rainfall_sha256 = (Get-Prop $pl 'rainfall_sha256')
+                        status = 'pending'; status_history = @([ordered]@{ status = 'pending'; utc = (Get-Date).ToUniversalTime().ToString('o') }); message = '' }
+                })
+        }
+        Write-JsonFile $script:ExecPlanPath $script:ExecPlan
+        $session.execution_plan = $script:ExecPlanPath
         $session.status = 'running'
         Write-JsonFile $sessionMetaPath $session
         $stop = $false
@@ -2194,6 +2356,7 @@ function Invoke-Main {
                 $row = New-SummaryRow $ctx $r
                 $row.run_status = 'not_run_stopped_after_failure'; $row.message = 'on_failure=stop after an earlier failed run'
                 Add-CsvRow $ctx.SummaryCsv $script:SummaryColumns $row
+                Set-PlanRunStatus $r.run_id $row.run_status $row.message
                 $results += $row.run_status
                 continue
             }
@@ -2201,6 +2364,7 @@ function Invoke-Main {
                 $row = New-SummaryRow $ctx $r
                 $row.run_status = 'not_run_preflight_failed'; $row.message = ($plan.errors -join '; ')
                 Add-CsvRow $ctx.SummaryCsv $script:SummaryColumns $row
+                Set-PlanRunStatus $r.run_id $row.run_status $row.message
                 $results += $row.run_status
                 continue
             }
@@ -2216,12 +2380,44 @@ function Invoke-Main {
         $session.status = 'interrupted'
         $exitCode = 3
         throw
+    } catch {
+        # Unexpected exception: record it; runs not yet launched are marked.
+        $msg = $_.Exception.Message
+        Write-RunnerEvent "runner error: $msg" 'ERROR'
+        $session.status = $(if (-not $lockHeld -and -not $ValidateOnly) { 'lock_refused' } else { 'runner_error' })
+        $session.runner_error = [ordered]@{ message = $msg; type = $_.Exception.GetType().FullName; script_line = $_.InvocationInfo.ScriptLineNumber }
+        $exitCode = 2
+        if ($script:ExecPlan) {
+            foreach ($pr in @($script:ExecPlan.runs | Where-Object { $_.status -eq 'pending' })) {
+                $rs = $runs | Where-Object { $_.run_id -eq $pr.run_id } | Select-Object -First 1
+                $row = New-SummaryRow $ctx $rs
+                $row.run_status = 'not_launched_runner_error'; $row.message = "not launched: runner error in an earlier step: $msg"
+                try { Add-CsvRow $ctx.SummaryCsv $script:SummaryColumns $row } catch { }
+                Set-PlanRunStatus $pr.run_id $row.run_status $row.message
+            }
+        }
     } finally {
         if ($script:Interrupted) { $session.status = 'interrupted'; $exitCode = 3 }
         $endLocal = Get-Date
         $session.ended_local = $endLocal.ToString('o'); $session.ended_utc = $endLocal.ToUniversalTime().ToString('o')
         $session.utc_offset_minutes_at_end = Get-UtcOffsetMinutes $endLocal
-        if ($lockHeld) { Exit-DirectoryLock $ctx }
+        # The lock is released only once the launched CityCAT process has exited.
+        $stillRunning = $null
+        if ($script:ActiveChild) {
+            $ac = $script:ActiveChild
+            try { [void]$ac.WaitForExit([int]([math]::Max(0, $ctx.ChildExitWaitSeconds) * 1000)) } catch { }
+            $exited = $true
+            try { $exited = $ac.HasExited } catch { $exited = $true }
+            if (-not $exited) { $stillRunning = $ac.Id } else { $script:ActiveChild = $null }
+        }
+        if ($null -ne $stillRunning) {
+            $session.child_process_still_running = [ordered]@{ pid = $stillRunning; lock_kept = [System.IO.Path]::Combine($ctx.WorkDir, $ctx.LockName)
+                note = 'CityCAT child did not exit; the working-directory lock is kept (child PID in the lock file) and blocks new runners until that process ends' }
+            Write-RunnerEvent "child_process_still_running: CityCAT PID $stillRunning has not exited; the working-directory lock is kept" 'ERROR'
+            if ($session.status -notin @('interrupted', 'runner_error')) { $session.status = 'runner_error' }
+            $exitCode = 4
+            if ($script:LockStream) { $script:LockStream.Dispose(); $script:LockStream = $null }
+        } elseif ($lockHeld) { Exit-DirectoryLock $ctx }
         if (-not $ValidateOnly) {
             Invoke-Backup $ctx
             $session.backup_status = $ctx.BackupStatus

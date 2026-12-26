@@ -98,10 +98,11 @@ def pwsh_cmd(manifest: Path, *extra: str) -> list[str]:
     return cmd + ["-File", str(RUNNER), "-Manifest", str(manifest), *extra]
 
 
-def run_runner(manifest: Path, *extra: str, timeout: int = 180) -> subprocess.CompletedProcess:
+def run_runner(manifest: Path, *extra: str, timeout: int = 180, env: dict | None = None) -> subprocess.CompletedProcess:
     # stdout is piped: the snap build of pwsh used for development aborts when
     # attached to a non-interactive console.
-    return subprocess.run(pwsh_cmd(manifest, *extra), capture_output=True, text=True, timeout=timeout)
+    full_env = None if env is None else {**os.environ, **env}
+    return subprocess.run(pwsh_cmd(manifest, *extra), capture_output=True, text=True, timeout=timeout, env=full_env)
 
 
 def sessions(wd: Path) -> list[Path]:
@@ -800,6 +801,147 @@ class TestMeshProvenance(RunnerTestCase):
         self.assertRun(p, 0)
         smeta = json.loads((sessions(wd)[-1] / "session_metadata.json").read_text())
         self.assertTrue(smeta["mesh_inputs"]["spatial_initial_water_level:IWL.txt"].startswith("sha256:"))
+
+
+ISO_RX = re.compile(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?(Z|[+-]\d\d:\d\d)?$")
+
+
+class TestDurableRecords(RunnerTestCase):
+    """EX-CR04: every requested run stays identifiable after errors and hard kills."""
+
+    def plan(self, sd: Path) -> dict:
+        return {r["run_id"]: r for r in json.loads((sd / "execution_plan.json").read_text())["runs"]}
+
+    def test_execution_plan_transitions(self):
+        wd = make_workdir(self.root, rainfalls=(1, 2))
+        self.assertRun(run_runner(write_manifest(wd, [{"rainfall_id": 1, "config_id": 1, "mesh_mode": "none"}])), 0)
+        m = write_manifest(wd, [{"rainfall_id": 1, "config_id": 1, "mesh_mode": "none"},
+                                {"rainfall_id": 2, "config_id": 1, "mesh_mode": "none"}])
+        self.assertRun(run_runner(m), 0)
+        pl = self.plan(sessions(wd)[-1])
+        self.assertEqual([h["status"] for h in pl["R1C1"]["status_history"]], ["pending", "skipped_previously_validated"])
+        self.assertEqual([h["status"] for h in pl["R2C1"]["status_history"]], ["pending", "launching", "running", "completed_validated"])
+        self.assertEqual(pl["R2C1"]["command_line"], "mock_citycat.py -r 2 -c 1")
+        self.assertEqual((pl["R2C1"]["expected_outputs"], pl["R2C1"]["expected_output_times_s"]), (4, [0, 300, 600, 900]))
+        self.assertEqual(len(pl["R2C1"]["config_sha256"]), 64)
+        self.assertEqual(len(pl["R2C1"]["rainfall_sha256"]), 64)
+        self.assertIsInstance(pl["R2C1"]["child_pid"], int)
+
+    def test_injected_exception_gives_runner_error_and_releases_lock_after_child_exit(self):
+        wd = make_workdir(self.root, rainfalls=(1, 2))
+        m = write_manifest(wd, [{"rainfall_id": 1, "config_id": 1, "mesh_mode": "none"},
+                                {"rainfall_id": 2, "config_id": 1, "mesh_mode": "none"}], {"default": {"hang_seconds": 60}})
+        p = run_runner(m, env={"CITYCAT_RUNNER_TEST_FAULT": "exception_after_launch"})
+        self.assertRun(p, 2)
+        sd = sessions(wd)[-1]
+        smeta = json.loads((sd / "session_metadata.json").read_text())
+        self.assertEqual(smeta["status"], "runner_error")
+        self.assertIn("injected test fault", smeta["runner_error"]["message"])
+        s = summary(sd)
+        self.assertEqual((s["R1C1"]["run_status"], s["R1C1"]["execution_status"]), ("runner_error", "runner_error"))
+        self.assertIn("injected test fault", s["R1C1"]["message"])
+        self.assertEqual(s["R1C1"]["validation_level"], "interrupted_quick_only")
+        self.assertEqual(s["R2C1"]["run_status"], "not_launched_runner_error")
+        pl = self.plan(sd)
+        self.assertEqual((pl["R1C1"]["status"], pl["R2C1"]["status"]), ("runner_error", "not_launched_runner_error"))
+        self.assertFalse(pid_alive(pl["R1C1"]["child_pid"]), "child must have exited")
+        self.assertFalse((wd / ".citycat_runner.lock").exists(), "lock released after the child exited")
+
+    @unittest.skipIf(os.name == "nt", "kills the orphaned mock with POSIX signals")
+    def test_child_still_running_keeps_lock(self):
+        wd = make_workdir(self.root, rainfalls=(1, 2))
+        m = write_manifest(wd, [{"rainfall_id": 1, "config_id": 1, "mesh_mode": "none"}], {"default": {"hang_seconds": 60}},
+                           child_exit_wait_seconds=1)
+        p = run_runner(m, env={"CITYCAT_RUNNER_TEST_FAULT": "exception_after_launch_no_kill"})
+        sd = sessions(wd)[-1]
+        child = self.plan(sd)["R1C1"]["child_pid"]
+        try:
+            self.assertRun(p, 4)
+            smeta = json.loads((sd / "session_metadata.json").read_text())
+            self.assertEqual(smeta["child_process_still_running"]["pid"], child)
+            self.assertTrue(pid_alive(child))
+            lock = wd / ".citycat_runner.lock"
+            self.assertTrue(lock.exists())
+            self.assertIn(f"child_pid={child}", lock.read_text())
+            m2 = write_manifest(wd, [{"rainfall_id": 2, "config_id": 1, "mesh_mode": "none"}])
+            p2 = run_runner(m2)
+            self.assertRun(p2, 2)
+            self.assertIn(f"CityCAT process PID {child}", p2.stdout)
+            self.assertFalse((wd / "R2C1_SurfaceMaps").exists())
+        finally:
+            if pid_alive(child):
+                os.kill(child, signal.SIGKILL)
+        time.sleep(0.5)
+        (wd / "mock_behaviour.json").unlink()
+        self.assertRun(run_runner(write_manifest(wd, [{"rainfall_id": 2, "config_id": 1, "mesh_mode": "none"}])), 0)
+
+    @unittest.skipIf(os.name == "nt", "POSIX signals")
+    def test_hard_kill_recovery(self):
+        wd = make_workdir(self.root, rainfalls=(1, 2))
+        m = write_manifest(wd, [{"rainfall_id": 1, "config_id": 1, "mesh_mode": "none"},
+                                {"rainfall_id": 2, "config_id": 1, "mesh_mode": "none"}],
+                           {"default": {"outputs_to_write": 2, "hang_after_outputs_seconds": 60}})
+        proc = subprocess.Popen(pwsh_cmd(m), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        deadline = time.monotonic() + 40
+        sd = None
+        while time.monotonic() < deadline:
+            ss = sessions(wd)
+            ev = ss[-1] / "output_observation_events.csv" if ss else None
+            res = ss[-1] / "resource_monitoring.csv" if ss else None
+            if ev and ev.exists() and len(read_csv(ev)) >= 2 and res.exists() and len(read_csv(res)) >= 1:
+                sd = ss[-1]
+                break
+            time.sleep(0.2)
+        self.assertIsNotNone(sd, "observation events and samples are written during the run")
+        child = self.plan(sd)["R1C1"]["child_pid"]
+        proc.kill()
+        proc.communicate(timeout=30)
+        if pid_alive(child):
+            os.kill(child, signal.SIGKILL)
+        pl = self.plan(sd)
+        self.assertEqual((pl["R1C1"]["status"], pl["R2C1"]["status"]), ("running", "pending"))
+        self.assertFalse((sd / "simulation_summary.csv").exists())
+        self.assertGreaterEqual(len(read_csv(sd / "resource_monitoring.csv")), 1)
+        names = {r["file_name"] for r in read_csv(sd / "output_observation_events.csv")}
+        self.assertTrue({"R1_C1_T0_0min.rsl", "R1_C1_T1_5min.rsl"} <= names)
+        acp.analyse_session(sd)
+        perf = {r["run_id"]: r for r in read_csv(sd / "analysis" / "performance_summary.csv")}
+        self.assertEqual(perf["R1C1"]["run_status"], "incomplete_unknown_runner_terminated")
+        self.assertIn("poll_observations_from_incremental_events", perf["R1C1"]["flags"])
+        self.assertEqual(perf["R2C1"]["run_status"], "not_launched_session_terminated")
+        self.assertEqual(perf["R2C1"]["timing_qc_status"], "not_applicable")
+
+    def test_iso_dates_in_every_json_file(self):
+        wd = make_workdir(self.root, rainfalls=(1, 2))
+        m = write_manifest(wd, [{"rainfall_id": 1, "config_id": 1, "mesh_mode": "create"},
+                                {"rainfall_id": 2, "config_id": 1, "mesh_mode": "reuse"}])
+        self.assertRun(run_runner(m), 0)
+        self.assertRun(run_runner(m, "-ValidateOnly"), 0)  # adds preflight_report.json (both runs would be skipped)
+        files = list((wd / "citycat_runner_logs").rglob("*.json"))
+        self.assertGreaterEqual(len(files), 6)
+        checked = 0
+
+        def walk(o, key=""):
+            nonlocal checked
+            if isinstance(o, dict):
+                for k, v in o.items():
+                    walk(v, k)
+            elif isinstance(o, list):
+                for v in o:
+                    walk(v, key)
+            elif isinstance(o, str):
+                self.assertNotIn("/Date(", o)
+                if o and (key.endswith(("_utc", "_local")) or key in ("utc",)):
+                    self.assertRegex(o, ISO_RX, key)
+                    checked += 1
+        for f in files:
+            text = f.read_text(encoding="utf-8-sig")
+            self.assertNotIn("\\/Date(", text, f)
+            walk(json.loads(text))
+        meta = json.loads((sessions(wd)[-2] / "runs" / "R1C1" / "run_metadata.json").read_text())
+        for k in ("launch_local", "launch_utc", "end_local", "end_utc"):
+            self.assertRegex(meta["summary"][k], ISO_RX, k)
+        self.assertGreater(checked, 20)
 
 
 VALIDATOR_HELPER = HERE / "validate_table.ps1"

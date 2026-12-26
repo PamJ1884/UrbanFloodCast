@@ -41,7 +41,12 @@ run registry shows the same outputs were already validated
 (`skipped_previously_validated`); `1` at least one run failed, was
 incomplete, was not run or was blocked by existing unverified outputs (with
 `-ValidateOnly`: pre-flight passed but at least one run would be blocked);
-`2` manifest, pre-flight or lock error (nothing launched); `3` interrupted.
+`2` manifest, pre-flight or lock error (nothing launched), or an unexpected
+runner error (session status `runner_error`, see [Recovery](#recovery-and-durable-records));
+`3` interrupted; `4` runner error and the CityCAT process could not be
+confirmed as exited, so the working-directory lock is kept.
+`completed_quick_validated` (requested `quick` validation) counts as
+success for the exit code.
 
 ## BLADES acceptance procedure
 
@@ -152,6 +157,7 @@ the manifest's folder.
 | `hash_inputs` | `true` | SHA-256 of all inputs in `session_metadata.json` (mesh-relevant inputs are always hashed when a mesh mode is used); with `false` there is no combined input SHA-256 and existing outputs are always blocked, never skipped |
 | `min_free_disk_gb` | – | abort pre-flight below this free space |
 | `max_runtime_seconds` | – | kill the launched process after this time; also per run |
+| `child_exit_wait_seconds` | `30` | how long the runner waits for the CityCAT process to exit before keeping the lock (see [Recovery](#recovery-and-durable-records)) |
 | `inputs.dem`, `.buildings`, `.green_areas` | `Domain_DEM.asc`, `Buildings.txt`, `GreenAreas.txt` | required unless set to `null` |
 | `inputs.optional` | `[]` | further files that must exist and be non-empty (e.g. `FrictionCoeffs.txt`) |
 | `inputs.mesh_relevant_optional` | `[]` | optional files that also enter the mesh fingerprint |
@@ -254,8 +260,11 @@ PowerShell 5.1 / .NET Framework has not been measured: run
     session_metadata.json               host, executable SHA-256, input hashes, settings, pre-flight, status
     manifest_used.json                  exact manifest copy
     events.log                          timestamped runner log
+    execution_plan.json                 every requested run (command line, expected outputs, input hashes) and its
+                                        status history: pending -> launching -> running -> final (atomic writes)
     simulation_summary.csv              one row per requested run
     resource_monitoring.csv             process samples (incremental)
+    output_observation_events.csv       first sighting / size change of each output file (incremental)
     output_inventory.csv                every output file: size, original last-write and creation times, origin
     rsl_validation.csv                  one row per expected output
     output_observations.csv             polling estimates of file appearance / last size change
@@ -420,14 +429,55 @@ The runner therefore applies conservative rules:
   terminates that PID only.
 * **Interruption.** Ctrl+C or any runner error stops the launched process (it
   must not outlive the lock). The runner then records the run as
-  `interrupted` or `runner_error` and releases the lock. After a hard kill of
-  the runner, `run_metadata.json` remains with `status: running` and the
-  analyser reports `incomplete_unknown_runner_terminated`.
+  `interrupted` or `runner_error` and releases the lock only after the
+  process has exited (see [Recovery](#recovery-and-durable-records)).
 * **Backup** (optional): after each run and at the end, the session folder,
   logs and metadata only, is copied to
   `<destination>/<experiment_id>/<session_id>/`. The destination root must
   already exist; it is never created. `.rsl` files and files above
   `max_file_mb` are never copied. A failed backup is recorded, not fatal.
+
+### Recovery and durable records
+
+Every requested run stays identifiable after an interruption, an unexpected
+exception or a hard termination of the runner:
+
+* `execution_plan.json` is written before the first launch with every
+  requested run (command line, expected outputs and times, config, rainfall,
+  input and mesh-input hashes) at status `pending`, and updated with an
+  atomic replace at every transition: `pending` → `launching` → `running`
+  (with `child_pid`) → final status. Each entry keeps its status history.
+* Resource samples and output observations are appended while the run is in
+  progress (`resource_monitoring.csv`, `output_observation_events.csv`), so
+  they survive a hard kill; `output_observations.csv` (one row per file) is
+  written after the run.
+* Unexpected exceptions: the current run gets `execution_status =
+  run_status = runner_error` with the exception message, runs not yet
+  launched get `not_launched_runner_error`, and the session status is
+  `runner_error` with the message, type and script line (`runner_error`
+  in `session_metadata.json`). Exit code 2.
+* Before releasing the working-directory lock the runner waits up to
+  `child_exit_wait_seconds` (default 30) for the CityCAT process and checks
+  `HasExited`. If it has not exited, the session records
+  `child_process_still_running` with the PID, the lock file keeps
+  `child_pid` and its start time, and the runner exits with 4. A later
+  runner refuses to start while that process is alive (same PID and start
+  time), and recovers the lock once it has ended.
+* The analyser reconciles `execution_plan.json` with
+  `simulation_summary.csv` and `run_metadata.json`. A run without a summary
+  row is `not_launched_session_terminated` if it was still `pending`, and
+  `incomplete_unknown_runner_terminated` if it was `launching` or
+  `running`. Success is never inferred. Observation times then come from
+  the incremental events (flag `poll_observations_from_incremental_events`).
+* Every date in every JSON file is an ISO 8601 round-trip string, including
+  those inside `run_metadata.json` → `summary` (Windows PowerShell 5.1's
+  `ConvertTo-Json` would write `\/Date(…)\/`); NaN and infinities are
+  written as `null`.
+
+The test suite injects runner faults through the environment variable
+`CITYCAT_RUNNER_TEST_FAULT` (`exception_after_launch`,
+`exception_after_launch_no_kill`). It is ignored unless set; never set it
+for real runs.
 
 ### Existing outputs
 
@@ -573,7 +623,7 @@ Executed on 2026-12-19 (Round 1 corrections re-run on 2026-12-22, Round 1.1, 1.2
 | Test | Where | Result |
 |---|---|---|
 | `test_analyse_citycat_performance.py` (54 tests: phases, midnight rollover with full and time-only dates, incomplete runs, missing entries, invalid timestamps, non-monotonic and duplicate entries, 60/90 s frequencies, stale and mismatched logs, unrecognised events, write/solver estimates, schema, session reconciliation; Round 1: output comparison incl. header-only, NaN/negative depth, truncated, duplicate/unexpected indices, malformed rows, overflow, Windows non-finite tokens, max-depth, tolerances, 400-cell case; timing QC incl. exclusion of other-run entries, stale/non-monotonic/UTC-offset/missing log, negative estimates, provenance; Round 1.1: max-depth row count vs RSL and `--expected-cells`, max-depth missing in both and `--no-max-depth`, coordinate set vs T0 for RSL and max-depth, same-directory refusal) | Linux | 54/54 pass |
-| `test_run_citycat_batch.py` (72 tests, mock CityCAT: create/reuse, variable frequency, flat/legacy, quick/full, validate-only, backup, exit codes, missing/empty/invalid/NaN outputs, crash, timeout, launch failure, duplicate IDs, missing inputs, executable hash, no-overwrite, stale log, mesh reuse gating and incompatibility, explicit mesh files, concurrent runner, SIGINT, SIGKILL and stale-lock recovery, CSV schema; Round 1: existing unverified/previously validated outputs, changed outputs or config after validation, failed-run leftovers, pre-existing max-depth file, `-ValidateOnly` skip/block report, old registry schema, overhead columns; Round 1.1: changed DEM, changed green areas, input hashes unavailable, quick validation then full; Round 2 EX-CR01: compiled row validator (15 non-finite/overflow tokens, 8 malformed-row kinds, negative depth vs tolerance, off-grid, outside extent, duplicates, reordered rows, max-depth cell set, ≥ 200 MB file with memory bound and throughput), full validation through the runner (interior malformed rows, interior non-finite and overflow, negative depth beyond/within tolerance, off-grid/outside/duplicate/reordered coordinates, max-depth missing/malformed/inconsistent, expected_active_cells, duplicate and unexpected indices, DEM required, interrupted run quick only); EX-CR03: optional spatial input added/removed/modified, input modified after pre-flight, create with exit 0 but invalid outputs, quick-validated create, mesh modified during reuse, single mesh file and a no-flag run that modifies it, conservative config comparison and recorded relaxation, explicit files flag and first-use hashing, spatial initial water level declaration) | Linux, **pwsh 7.7.1** | 72/72 pass |
+| `test_run_citycat_batch.py` (77 tests, mock CityCAT: create/reuse, variable frequency, flat/legacy, quick/full, validate-only, backup, exit codes, missing/empty/invalid/NaN outputs, crash, timeout, launch failure, duplicate IDs, missing inputs, executable hash, no-overwrite, stale log, mesh reuse gating and incompatibility, explicit mesh files, concurrent runner, SIGINT, SIGKILL and stale-lock recovery, CSV schema; Round 1: existing unverified/previously validated outputs, changed outputs or config after validation, failed-run leftovers, pre-existing max-depth file, `-ValidateOnly` skip/block report, old registry schema, overhead columns; Round 1.1: changed DEM, changed green areas, input hashes unavailable, quick validation then full; Round 2 EX-CR01: compiled row validator (15 non-finite/overflow tokens, 8 malformed-row kinds, negative depth vs tolerance, off-grid, outside extent, duplicates, reordered rows, max-depth cell set, ≥ 200 MB file with memory bound and throughput), full validation through the runner (interior malformed rows, interior non-finite and overflow, negative depth beyond/within tolerance, off-grid/outside/duplicate/reordered coordinates, max-depth missing/malformed/inconsistent, expected_active_cells, duplicate and unexpected indices, DEM required, interrupted run quick only); EX-CR03: optional spatial input added/removed/modified, input modified after pre-flight, create with exit 0 but invalid outputs, quick-validated create, mesh modified during reuse, single mesh file and a no-flag run that modifies it, conservative config comparison and recorded relaxation, explicit files flag and first-use hashing, spatial initial water level declaration; EX-CR04: execution-plan transitions, injected runner exception, child still running keeps the lock, hard-kill recovery of pending and running runs with incremental observations, ISO dates in every JSON file) | Linux, **pwsh 7.7.1** | 77/77 pass |
 | `compare-outputs` and `log` on real CityCAT outputs of the 400-cell infiltration box (`03_experiments/CityCAT_Box_exp/citycat_infiltration_test`, 7200 s / 60 s, 121 outputs; read only) | Linux | R1C1 vs a byte copy EQUAL (121 × 400 + max-depth, max-depth cells = T0 cells); same directory refused (exit 2); C1 vs C2 DIFFERENT; `--expected-cells 399` DIFFERENT; log `timing_qc_status = ok` |
 | PSScriptAnalyzer 1.25.0 `PSUseCompatibleSyntax` (5.1), `PSUseCompatibleCommands` / `PSUseCompatibleTypes` (profile `win-48_x64_10.0.17763.0_5.1…framework`) | Linux, static | no findings (the rules were confirmed to flag `??`, `-AsHashtable` and `Path.GetRelativePath`) |
 | `CityCatTableValidator.cs` compiled with Roslyn under C# 5 language rules (the C# version of Windows PowerShell 5.1 `Add-Type`) | Linux, static | 0 diagnostics (control with C# 6 features rejected) |

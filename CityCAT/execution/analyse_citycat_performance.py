@@ -681,11 +681,17 @@ def analyse_session(session_dir: Path, out_dir: Path | None = None) -> dict:
     summary_rows = {r["run_id"]: r for r in read_csv(session_dir / "simulation_summary.csv")}
     inventory = read_csv(session_dir / "output_inventory.csv")
     observations = read_csv(session_dir / "output_observations.csv")
+    obs_events = read_csv(session_dir / "output_observation_events.csv")
+    plan = load_json(session_dir / "execution_plan.json") or {}
+    plan_runs = {r["run_id"]: r for r in plan.get("runs", []) if r.get("run_id")}
     runs_dir = session_dir / "runs"
-    run_ids = list(summary_rows)
+    # Every requested run: the execution plan first (written before the first
+    # launch), then summary rows and run folders not in the plan.
+    run_ids = list(plan_runs)
+    run_ids += [r for r in summary_rows if r not in plan_runs]
     if runs_dir.exists():
         for d in sorted(p for p in runs_dir.iterdir() if p.is_dir()):
-            if d.name not in summary_rows:
+            if d.name not in run_ids:
                 run_ids.append(d.name)
 
     init_rows, ts_rows, perf_rows = [], [], []
@@ -693,12 +699,23 @@ def analyse_session(session_dir: Path, out_dir: Path | None = None) -> dict:
     for rid in run_ids:
         sm = summary_rows.get(rid, {})
         meta = load_json(runs_dir / rid / "run_metadata.json") or {}
+        pr = plan_runs.get(rid, {})
         flags: list[str] = []
         status = sm.get("run_status") or ""
+        plan_launched = False
         if not sm:
-            st = meta.get("status", "unknown")
-            status = "incomplete_unknown_runner_terminated" if st in ("launching", "running", "preparing") else f"no_summary_row:{st}"
-            flags.append("no_summary_row_reconstructed_from_metadata")
+            # Reconstruction never infers success.
+            pst = pr.get("status")
+            st = meta.get("status") or pst or "unknown"
+            if pst in ("launching", "running") or st in ("launching", "running", "preparing"):
+                status = "incomplete_unknown_runner_terminated"
+                plan_launched = True
+            elif pst == "pending" and not meta:
+                status = "not_launched_session_terminated"
+            else:
+                status = f"no_summary_row:{st}"
+                plan_launched = bool(meta)
+            flags.append("no_summary_row_reconstructed_from_plan" if pr else "no_summary_row_reconstructed_from_metadata")
         offset = meta.get("utc_offset_minutes_at_launch")
         off_end = meta.get("utc_offset_minutes_at_end")
         if offset is not None and off_end is not None and offset != off_end:
@@ -708,6 +725,12 @@ def analyse_session(session_dir: Path, out_dir: Path | None = None) -> dict:
         expected = [(int(e["index"]), float(e["time_s"])) for e in meta.get("expected_outputs", []) or []]
         mt = {r["file_name"]: to_local_naive(r.get("last_write_utc"), offset) for r in inventory if r.get("run_id") == rid}
         pl = {r["file_name"]: to_local_naive(r.get("last_size_change_utc"), offset) for r in observations if r.get("run_id") == rid}
+        if not pl:  # runner killed before the end-of-run table: use the incremental events
+            for r in obs_events:
+                if r.get("run_id") == rid:
+                    pl[r["file_name"]] = to_local_naive(r.get("utc"), offset)
+            if pl:
+                flags.append("poll_observations_from_incremental_events")
         ctx = RunContext(
             session_id=session_id, run_id=rid,
             rainfall_id=first_int(sm.get("rainfall_id"), meta.get("rainfall_id")),
@@ -720,14 +743,14 @@ def analyse_session(session_dir: Path, out_dir: Path | None = None) -> dict:
             expected=expected, mtimes={k: v for k, v in mt.items() if v}, poll_last_change={k: v for k, v in pl.items() if v},
             summary=sm, flags=flags,
         )
-        launched = sm.get("execution_status", "not_launched") != "not_launched" or not sm
+        launched = (sm.get("execution_status", "not_launched") != "not_launched") if sm else plan_launched
         log_path = runs_dir / rid / "CityCat_Log.txt"
         if not launched:
             perf_rows.append({c: None for c in PERF_COLUMNS} | {
                 "session_id": session_id, "run_id": rid, "rainfall_id": ctx.rainfall_id, "config_id": ctx.config_id,
                 "mesh_mode": ctx.mesh_mode, "run_status": status, "execution_status": sm.get("execution_status"),
                 "output_status": sm.get("output_status"), "hydro_qc_status": sm.get("hydro_qc_status"),
-                "timing_qc_status": "not_applicable", "flags": ["not_launched"]})
+                "timing_qc_status": "not_applicable", "flags": ["not_launched"] + flags})
             report_runs.append({"run_id": rid, "run_status": status, "launched": False})
             continue
         log_text = log_path.read_text(encoding="utf-8", errors="replace") if log_path.exists() else None
@@ -747,6 +770,8 @@ def analyse_session(session_dir: Path, out_dir: Path | None = None) -> dict:
         "host": {k: smeta.get("host", {}).get(k) for k in ("hostname", "logical_processors_env", "logical_processors_cim", "total_physical_memory_bytes", "processor_names")},
         "executable": smeta.get("executable"),
         "runs": report_runs,
+        "execution_plan": {"present": bool(plan), "planned_runs": list(plan_runs),
+                           "plan_status": {k: v.get("status") for k, v in plan_runs.items()}},
         "definitions": DEFINITIONS,
     }
     with open(out_dir / "analysis_report.json", "w", encoding="utf-8") as fh:
@@ -778,6 +803,11 @@ DEFINITIONS = {
         "not_applicable": "run not launched",
         "row_level": "in timestep_timings.csv a row is 'unreliable' when its write or solver estimate is negative beyond the 1 s clock resolution; its estimates are left empty and excluded from the run sums",
         "process_metrics": "end_to_end_s, CPU time and peak memory come from the runner and the OS and are kept whatever the timing_qc_status",
+    },
+    "reconstructed_run_status": {
+        "not_launched_session_terminated": "in execution_plan.json at 'pending' and no summary row: never launched before the session ended",
+        "incomplete_unknown_runner_terminated": "left at 'launching' or 'running' (plan or run_metadata.json) without a summary row: outcome unknown, never treated as success",
+        "no_summary_row:<status>": "a final status in the plan or metadata but no summary row (should not occur); reported as found, never as success",
     },
     "provenance_classes": {
         "exact_stopwatch": "runner System.Diagnostics.Stopwatch (monotonic, sub-millisecond)",
