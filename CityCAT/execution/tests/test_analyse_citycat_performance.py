@@ -698,5 +698,62 @@ class TestTimingQC(unittest.TestCase):
         self.assertIn("not per numerical timestep", acp.DEFINITIONS["output_interval_not_numerical_timestep"])
 
 
+
+class TestNormalisedMetrics(unittest.TestCase):
+    """EX-CR08: normalised performance metrics."""
+
+    SUMMARY = {"execution_status": "success", "output_status": "complete", "rsl_data_rows": "2000000",
+               "total_output_bytes": "246000000", "found_outputs": "2", "cpu_total_s": "7200",
+               "cpu_time_source": "Process times read after exit", "launch_delay_s": "2.5",
+               "launch_delay_source": "Process.StartTime (OS) minus runner clock immediately before Start-Process",
+               "process_runtime_s": "3900", "process_runtime_source": "Process.ExitTime - Process.StartTime (OS process times)"}
+
+    def ctx(self, **kw) -> "acp.RunContext":
+        base = dict(session_id="S", run_id="R", rainfall_id=1, config_id=1, mesh_mode="create", run_status="completed_validated",
+                    frequency_s=300.0, runtime_s=600.0, expected=[(0, 0.0), (1, 300.0)], end_to_end_s=4000.0,
+                    end_to_end_source="System.Diagnostics.Stopwatch (launch to process exit)", summary=dict(self.SUMMARY),
+                    grid={"ncols": 2000, "nrows": 1000, "cellsize": 1.0},
+                    mtimes={"R1_C1_T0_0min.rsl": datetime(2026, 12, 19, 14, 46, 5)})
+        base.update(kw)
+        return acp.RunContext(**base)
+
+    def test_formulas(self):
+        _, rows, perf = acp.analyse_run(self.ctx(), (LOGS / "prompt_example.log").read_text())
+        self.assertEqual(perf["timing_qc_status"], "ok", perf["flags"])
+        self.assertEqual((perf["active_cells"], perf["ncols"], perf["nrows"], perf["cellsize_m"]), (2000000, 2000, 1000, 1.0))
+        self.assertEqual((perf["total_output_bytes"], perf["n_outputs"], perf["launch_delay_s"]), (246000000, 2, 2.5))
+        self.assertEqual((perf["runtime_basis"], perf["runtime_basis_s"]), ("process_runtime_s", 3900.0))
+        self.assertAlmostEqual(perf["runtime_s_per_sim_hour"], 3900 / (600 / 3600))            # 23400
+        self.assertAlmostEqual(perf["runtime_s_per_sim_hour_per_million_cells"], 23400 / 2.0)  # 11700
+        self.assertAlmostEqual(perf["wall_s_per_sim_hour"], 4000 / (600 / 3600))
+        self.assertAlmostEqual(perf["cpu_core_hours"], 2.0)
+        # mesh phase 'Generating raster' 14:19:39 -> 'Raster Generated' 14:44:43 = 1504 s
+        self.assertEqual(perf["mesh_creation_cost_s"], 1504.0)
+        self.assertAlmostEqual(perf["mesh_phase_share"], 1504 / 4000)
+        # one solver estimate: interval 14:46:03 -> 15:21:37 (2134 s) minus T0 write estimate 2 s, over 300 sim s
+        self.assertAlmostEqual(perf["solver_est_s_per_sim_hour"], 2132 / (300 / 3600))
+        self.assertIn("runtime_s_per_sim_hour=derived_from_os_process_times", perf["timing_provenance"])
+        self.assertIn("process_runtime_s=os_process_times", perf["timing_provenance"])
+
+    def test_fallback_to_wall_clock_and_reuse_runs(self):
+        sm = dict(self.SUMMARY, process_runtime_s="", process_runtime_source="unavailable: process did not exit")
+        _, _, perf = acp.analyse_run(self.ctx(summary=sm, mesh_mode="reuse"), (LOGS / "prompt_example.log").read_text())
+        self.assertEqual((perf["runtime_basis"], perf["runtime_basis_s"]), ("wall_clock_s_fallback", 4000.0))
+        self.assertIn("runtime_basis_wall_clock_fallback", perf["flags"])
+        self.assertAlmostEqual(perf["runtime_s_per_sim_hour"], 24000.0)
+        self.assertIn("runtime_s_per_sim_hour=derived_from_exact_stopwatch_fallback", perf["timing_provenance"])
+        self.assertIsNone(perf.get("mesh_creation_cost_s"))  # only create runs carry the creation cost
+
+    def test_not_computed_for_unvalidated_or_unreliable_runs(self):
+        _, _, perf = acp.analyse_run(self.ctx(run_status="completed_outputs_invalid"), (LOGS / "prompt_example.log").read_text())
+        self.assertIsNone(perf.get("runtime_s_per_sim_hour"))
+        self.assertIn("normalised_metrics_not_computed:completed_outputs_invalid", perf["flags"])
+        _, _, perf = acp.analyse_run(self.ctx(), (LOGS / "non_monotonic.log").read_text())
+        self.assertEqual(perf["timing_qc_status"], "unreliable")
+        self.assertIsNone(perf.get("solver_est_s_per_sim_hour"))
+        self.assertIsNone(perf.get("mesh_phase_share"))
+        self.assertIsNotNone(perf.get("runtime_s_per_sim_hour"))  # process metrics are kept
+
+
 if __name__ == "__main__":
     unittest.main()

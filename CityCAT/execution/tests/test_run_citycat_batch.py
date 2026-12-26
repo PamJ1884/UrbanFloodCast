@@ -1010,6 +1010,73 @@ class TestContention(RunnerTestCase):
         self.assertEqual(smeta["settings"]["contention_thresholds"]["max_system_cpu_pct_excl_citycat"], 99)
 
 
+class TestNormalisedRunner(RunnerTestCase):
+    """EX-CR08: launch delay, process runtime and the disk estimate."""
+
+    def test_launch_delay_and_process_runtime(self):
+        wd = make_workdir(self.root, rainfalls=(1,))
+        self.assertRun(run_runner(write_manifest(wd, [{"rainfall_id": 1, "config_id": 1, "mesh_mode": "create"}],
+                                                 {"default": {"seconds_per_output": 0.3}})), 0)
+        sd = sessions(wd)[-1]
+        s = summary(sd)["R1C1"]
+        ld, pr, wall = float(s["launch_delay_s"]), float(s["process_runtime_s"]), float(s["wall_clock_s"])
+        self.assertIn("Process.StartTime", s["launch_delay_source"])
+        self.assertIn("Process.ExitTime", s["process_runtime_source"])
+        self.assertLess(abs(ld), 5)
+        self.assertGreater(pr, 0.5)
+        self.assertLess(pr, wall + 0.5)
+        acp.analyse_session(sd)
+        perf = read_csv(sd / "analysis" / "performance_summary.csv")[0]
+        self.assertEqual((perf["runtime_basis"], perf["active_cells"], perf["ncols"], perf["nrows"], perf["cellsize_m"], perf["n_outputs"]),
+                         ("process_runtime_s", "400", "20", "20", "5", "4"))
+        self.assertAlmostEqual(float(perf["runtime_s_per_sim_hour"]), pr / (900 / 3600), places=2)
+        self.assertAlmostEqual(float(perf["runtime_s_per_sim_hour_per_million_cells"]), pr / (900 / 3600) / 0.0004, delta=1)
+        print(f"\n[EX-CR08] launch_delay_s {ld:.3f}, process_runtime_s {pr:.3f}, wall_clock_s {wall:.3f}")
+
+    def test_not_launched_rows_have_sources(self):
+        wd = make_workdir(self.root, rainfalls=(1,))
+        out = wd / "R1C1_SurfaceMaps"
+        out.mkdir()
+        (out / "R1_C1_T0_0min.rsl").write_text("XCen YCen Depth Vx Vy T_0.000_sec\r\n")
+        self.assertRun(run_runner(write_manifest(wd, [{"rainfall_id": 1, "config_id": 1, "mesh_mode": "none"}])), 1)
+        s = summary(sessions(wd)[-1])["R1C1"]
+        self.assertEqual((s["launch_delay_source"], s["process_runtime_source"]), ("not_launched", "not_launched"))
+
+    def test_disk_estimate_warning_failure_and_sources(self):
+        wd = make_workdir(self.root, rainfalls=(1,))
+        runs = [{"rainfall_id": 1, "config_id": 1, "mesh_mode": "none"}]
+
+        def report(**over) -> tuple[subprocess.CompletedProcess, dict]:
+            p = run_runner(write_manifest(wd, runs, **over), "-ValidateOnly")
+            return p, json.loads((sessions(wd)[-1] / "preflight_report.json").read_text())["disk_estimate"]
+
+        p, de = report()
+        self.assertRun(p, 0)
+        self.assertEqual((de["status"], de["bytes_per_row"]), ("ok", 41))
+        self.assertIn("default", de["bytes_per_row_source"])
+        self.assertEqual(de["estimate_bytes"], 5 * 400 * 41)  # (4 outputs + max-depth) x 400 DEM cells x 41
+        p, de = report(disk_estimate={"bytes_per_row": 1e15})
+        self.assertRun(p, 2)
+        self.assertEqual(de["status"], "insufficient")
+        self.assertIn("exceeds free disk space", p.stdout)
+        free = shutil.disk_usage(Path(wd).anchor).free
+        p, de = report(disk_estimate={"bytes_per_row": free / 1.25 / (5 * 400)})
+        self.assertRun(p, 0)
+        self.assertEqual(de["status"], "low")
+        self.assertIn("less than 1.5 x the estimated output size", p.stdout)
+        p, de = report(validation={"expected_active_cells": 100})
+        self.assertEqual(de["runs"][0]["cells_source"], "expected_active_cells")
+        # after a validated run, bytes per row come from that run
+        self.assertRun(run_runner(write_manifest(wd, runs)), 0)
+        s = summary(sessions(wd)[-1])["R1C1"]
+        (wd / "Rainfall_Data_2.txt").write_text((wd / "Rainfall_Data_1.txt").read_text())
+        p = run_runner(write_manifest(wd, [{"rainfall_id": 2, "config_id": 1, "mesh_mode": "none"}]), "-ValidateOnly")
+        self.assertRun(p, 0)
+        de = json.loads((sessions(wd)[-1] / "preflight_report.json").read_text())["disk_estimate"]
+        self.assertIn("previous run R1C1", de["bytes_per_row_source"])
+        self.assertAlmostEqual(de["bytes_per_row"], int(s["total_output_bytes"]) / (5 * 400), places=3)
+
+
 VALIDATOR_HELPER = HERE / "validate_table.ps1"
 
 

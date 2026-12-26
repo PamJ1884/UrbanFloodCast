@@ -95,6 +95,7 @@ $script:SummaryColumns = @(
     'exit_code', 'exit_code_source',
     'launch_local', 'launch_utc', 'end_local', 'end_utc',
     'wall_clock_s', 'wall_clock_source',
+    'launch_delay_s', 'launch_delay_source', 'process_runtime_s', 'process_runtime_source',
     'qc_duration_s', 'mesh_bookkeeping_s', 'backup_duration_s',
     'cpu_total_s', 'cpu_user_s', 'cpu_kernel_s', 'cpu_time_source',
     'mean_cpu_cores_used',
@@ -1271,6 +1272,66 @@ function Update-OutputObservations {
 # ---------------------------------------------------------------------------
 # Manifest loading and validation
 # ---------------------------------------------------------------------------
+function Get-DiskEstimate {
+    <# Space needed by the requested runs: per run (expected outputs + 1 if
+       CreateMaxDepthFile) x cells x bytes per row. Cells: expected_active_cells,
+       else DEM ncols x nrows (upper bound). Bytes per row: manifest
+       disk_estimate.bytes_per_row, else the latest validated run in this
+       log root, else 41 (400-cell test box). Runs that will be skipped or
+       blocked by existing outputs write nothing. #>
+    param($Ctx, $M, $Runs, $Plans)
+    $res = [ordered]@{ status = 'not_estimated'; estimate_bytes = $null; free_bytes = $null; free_source = ''; bytes_per_row = $null
+        bytes_per_row_source = ''; runs = @(); message = '' }
+    $bpr = ConvertTo-Double ([string](Get-Prop (Get-Prop $M 'disk_estimate') 'bytes_per_row' ''))
+    if ($null -ne $bpr -and $bpr -gt 0) { $res.bytes_per_row = $bpr; $res.bytes_per_row_source = 'manifest disk_estimate.bytes_per_row' }
+    else {
+        $best = $null
+        $sroot = [System.IO.Path]::Combine($Ctx.LogRoot, 'sessions')
+        if (Test-Path -LiteralPath $sroot -PathType Container) {
+            foreach ($f in @(Get-ChildItem -LiteralPath $sroot -Filter 'simulation_summary.csv' -Recurse -File | Sort-Object LastWriteTimeUtc -Descending)) {
+                foreach ($r in @(Import-Csv -LiteralPath $f.FullName)) {
+                    $rows = [int64]0; $bytes = [int64]0; $nout = 0
+                    if ($r.run_status -ne 'completed_validated') { continue }
+                    if (-not [int64]::TryParse([string]$r.rsl_data_rows, [ref]$rows) -or -not [int64]::TryParse([string]$r.total_output_bytes, [ref]$bytes) -or -not [int]::TryParse([string]$r.found_outputs, [ref]$nout)) { continue }
+                    $files = $nout + $(if ((Get-Prop $r 'max_depth_status') -eq 'valid') { 1 } else { 0 })
+                    if ($rows -gt 0 -and $files -gt 0) { $best = @{ bpr = $bytes / [double]($files * $rows); src = "previous run $($r.run_id) in session $($r.session_id)" }; break }
+                }
+                if ($best) { break }
+            }
+        }
+        if ($best) { $res.bytes_per_row = $best.bpr; $res.bytes_per_row_source = $best.src }
+        else { $res.bytes_per_row = 41.0; $res.bytes_per_row_source = 'default: 41 bytes per row measured on the 400-cell test box' }
+    }
+    $demCells = $null
+    if ($Ctx.DemHeader) { $demCells = [int64]$Ctx.DemHeader['ncols'] * [int64]$Ctx.DemHeader['nrows'] }
+    $total = 0.0
+    foreach ($r in $Runs) {
+        $pl = $Plans[$r.run_id]
+        $st = Get-Prop (Get-Prop $pl 'existing_outputs') 'state' 'none'
+        if ($st -in @('previously_validated', 'unverified')) { continue }
+        $cells = $null; $csrc = ''
+        if ($null -ne $r.expected_active_cells) { $cells = [int64]$r.expected_active_cells; $csrc = 'expected_active_cells' }
+        elseif ($null -ne $demCells) { $cells = $demCells; $csrc = 'DEM ncols x nrows (upper bound)' }
+        if ($null -eq $cells) { $res.runs += [ordered]@{ run_id = $r.run_id; bytes = $null; cells_source = 'unknown' }; continue }
+        $files = @($pl.expected).Count + $(if ($pl.create_max_depth) { 1 } else { 0 })
+        $b = $files * $cells * $res.bytes_per_row
+        $total += $b
+        $res.runs += [ordered]@{ run_id = $r.run_id; files = $files; cells = $cells; cells_source = $csrc; bytes = [int64]$b }
+    }
+    $res.estimate_bytes = [int64]$total
+    try {
+        $outRoot = $Ctx.WorkDir
+        if ($Ctx.OutputLayout -eq 'flat') { $outRoot = $Ctx.FlatDir }
+        $di = New-Object System.IO.DriveInfo([System.IO.Path]::GetPathRoot($outRoot))
+        $res.free_bytes = $di.AvailableFreeSpace; $res.free_source = "DriveInfo($($di.Name)).AvailableFreeSpace"
+    } catch { $res.free_source = "unavailable: $($_.Exception.Message)"; return $res }
+    $gb = [math]::Round($total / 1GB, 2); $fgb = [math]::Round($res.free_bytes / 1GB, 2)
+    if ($res.free_bytes -lt $total) { $res.status = 'insufficient'; $res.message = "estimated output size $gb GiB exceeds free disk space $fgb GiB ($($res.bytes_per_row_source)); free space or reduce the runs" }
+    elseif ($res.free_bytes -lt 1.5 * $total) { $res.status = 'low'; $res.message = "free disk space $fgb GiB is less than 1.5 x the estimated output size $gb GiB" }
+    else { $res.status = 'ok' }
+    return $res
+}
+
 function Get-RunSpecs {
     param($M)
     $errors = @()
@@ -1317,6 +1378,7 @@ function New-SummaryRow {
     $row.mesh_mode = $Run.mesh_mode; $row.monitor_interval_s = $Ctx.MonitorInterval
     $row.validation_level = $Ctx.ValidationLevel
     $row.exit_code_source = 'not_launched'; $row.wall_clock_source = 'not_launched'
+    $row.launch_delay_source = 'not_launched'; $row.process_runtime_source = 'not_launched'
     $row.cpu_time_source = 'not_launched'; $row.peak_working_set_source = 'not_launched'; $row.peak_private_source = 'not_launched'
     $row.execution_status = 'not_launched'; $row.output_status = 'not_checked'; $row.hydro_qc_status = 'not_evaluated'
     $row.citycat_log_status = 'not_applicable'; $row.mesh_status = 'not_applicable'
@@ -1919,6 +1981,25 @@ function Invoke-CityCatRun {
             $row.wall_clock_source = 'System.Diagnostics.Stopwatch (launch to process exit)'
             if (-not $normalEnd) { $row.wall_clock_source = 'System.Diagnostics.Stopwatch (launch to interruption)' }
         }
+        # Launch delay and CityCAT process runtime from the OS process times,
+        # so that Start-Process overhead is not counted as CityCAT runtime.
+        if ($proc) {
+            $pst = $null
+            try { $pst = $proc.StartTime } catch { $row.launch_delay_source = "unavailable: $($_.Exception.Message)"; $row.process_runtime_source = 'unavailable: no process start time' }
+            if ($null -ne $pst) {
+                $row.launch_delay_s = ($pst - $launchLocal).TotalSeconds
+                $row.launch_delay_source = 'Process.StartTime (OS) minus runner clock immediately before Start-Process'
+                if ($row.launch_delay_s -lt 0) { $row.launch_delay_source += ' (negative: OS start time and runner clock disagree)' }
+                try {
+                    if ($proc.HasExited) {
+                        $row.process_runtime_s = ($proc.ExitTime - $pst).TotalSeconds
+                        $row.process_runtime_source = $(if ($script:IsWin) { 'Process.ExitTime - Process.StartTime (OS process times)' } else { 'Process.ExitTime (exit observed by .NET) - Process.StartTime (/proc)' })
+                    } else { $row.process_runtime_source = 'unavailable: process did not exit' }
+                } catch { $row.process_runtime_source = "unavailable: $($_.Exception.Message)" }
+            }
+        } else {
+            $row.launch_delay_source = 'not_launched'; $row.process_runtime_source = 'not_launched'
+        }
         $meta.end_local = Format-Value $endLocal; $meta.end_utc = Format-Value $endUtc
         if ($null -ne $endLocal) { $meta.utc_offset_minutes_at_end = Get-UtcOffsetMinutes $endLocal }
 
@@ -2492,6 +2573,12 @@ function Invoke-Main {
                 runtime_s = Get-Prop $plan 'runtime_s'; frequency_s = Get-Prop $plan 'frequency_s'
                 existing_outputs = $plan.existing_outputs; errors = $plan.errors; warnings = $plan.warnings }
         }
+        # Disk estimate: expected outputs (plus the max-depth file) x cells x
+        # bytes per row, summed over the runs that would write outputs.
+        $de = Get-DiskEstimate $ctx $M $runs $plans
+        $session.disk_estimate = $de
+        if ($de.status -eq 'insufficient') { $pfErr += $de.message } elseif ($de.status -eq 'low') { $pfWarn += $de.message }
+        $session.preflight.disk_estimate = $de
         $session.preflight.errors = $pfErr
         $session.preflight.warnings += $pfWarn
         foreach ($w in $pfWarn) { Write-RunnerEvent $w 'WARN' }

@@ -87,7 +87,8 @@ TIMESTEP_COLUMNS = [
 PERF_COLUMNS = [
     "session_id", "run_id", "rainfall_id", "config_id", "mesh_mode", "run_status",
     "execution_status", "output_status", "hydro_qc_status", "timing_qc_status", "exit_code",
-    "end_to_end_s", "end_to_end_source", "log_span_s",
+    "end_to_end_s", "end_to_end_source", "launch_delay_s", "launch_delay_source", "process_runtime_s", "process_runtime_source",
+    "log_span_s",
     "initialization_total_s", "mesh_phase_label", "mesh_phase_s", "output_phase_s", "final_phase_s",
     "decomposition_residual_s", "sum_write_est_s", "sum_solver_and_overhead_est_s",
     "expected_outputs", "logged_outputs", "valid_outputs", "simulation_runtime_s",
@@ -95,6 +96,10 @@ PERF_COLUMNS = [
     "cpu_total_s", "cpu_time_source", "mean_cpu_cores_used", "peak_working_set_gib", "peak_working_set_source",
     "peak_private_gib", "min_system_free_ram_gib", "n_resource_samples",
     "qc_duration_s", "mesh_bookkeeping_s", "backup_duration_s",
+    "active_cells", "cellsize_m", "ncols", "nrows", "total_output_bytes", "n_outputs",
+    "runtime_basis", "runtime_basis_s", "wall_s_per_sim_hour", "runtime_s_per_sim_hour",
+    "runtime_s_per_sim_hour_per_million_cells", "cpu_core_hours", "solver_est_s_per_sim_hour", "mesh_phase_share",
+    "mesh_creation_cost_s",
     "contention_flag", "contention_reasons", "mean_system_cpu_pct_excl_citycat", "max_other_citycat_processes",
     "max_pages_input_per_s", "page_fault_count", "io_read_bytes", "io_write_bytes",
     "flags", "timing_provenance",
@@ -342,6 +347,7 @@ class RunContext:
     poll_last_change: dict[str, datetime] = field(default_factory=dict)
     summary: dict = field(default_factory=dict)
     flags: list[str] = field(default_factory=list)
+    grid: dict = field(default_factory=dict)
 
 
 def floor_second(dt: datetime | None) -> datetime | None:
@@ -382,6 +388,11 @@ PERF_PROVENANCE = {
     "min_system_free_ram_gib": "sampled_lower_bound",
     "qc_duration_s": "exact_stopwatch", "mesh_bookkeeping_s": "exact_stopwatch", "backup_duration_s": "exact_stopwatch",
     "mean_system_cpu_pct_excl_citycat": "estimate_sampled_system_counter", "max_pages_input_per_s": "sampled_system_counter",
+    "launch_delay_s": "os_process_time_minus_runner_clock", "process_runtime_s": "os_process_times",
+    "runtime_basis_s": "os_process_times", "wall_s_per_sim_hour": "derived_from_exact_stopwatch",
+    "runtime_s_per_sim_hour": "derived_from_os_process_times", "runtime_s_per_sim_hour_per_million_cells": "derived_from_os_process_times",
+    "cpu_core_hours": "derived_from_exact_process_counter", "solver_est_s_per_sim_hour": "derived_from_estimates",
+    "mesh_phase_share": "derived_mixed_clock", "mesh_creation_cost_s": "log_measured_1s",
     "page_fault_count": "exact_process_counter", "io_read_bytes": "exact_process_counter", "io_write_bytes": "exact_process_counter",
 }
 PERF_LOG_DERIVED = ["log_span_s", "initialization_total_s", "mesh_phase_s", "output_phase_s", "final_phase_s",
@@ -654,8 +665,12 @@ def analyse_run(ctx: RunContext, log_text: str | None) -> tuple[dict, list[dict]
         row["flags"] = rflags
         row["timing_provenance"] = provenance_label(row, TIMESTEP_PROVENANCE)
 
+    add_normalised_metrics(ctx, perf, rows, flags)
     init["timing_provenance"] = provenance_label(init, INIT_PROVENANCE)
     over: dict[str, str] = {}
+    if perf.get("runtime_basis") == "wall_clock_s_fallback":
+        for c in ("runtime_basis_s", "runtime_s_per_sim_hour", "runtime_s_per_sim_hour_per_million_cells"):
+            over[c] = "derived_from_exact_stopwatch_fallback"
     e2e_src = (ctx.end_to_end_source or "").lower()
     if "interrupt" in e2e_src or sm.get("execution_status") in ("interrupted", "timeout_killed", "runner_error"):
         over["end_to_end_s"] = "lower_bound_stopwatch_until_termination"
@@ -669,6 +684,50 @@ def analyse_run(ctx: RunContext, log_text: str | None) -> tuple[dict, list[dict]
         over["peak_private_gib"] = "lower_bound_sampled"
     perf["timing_provenance"] = provenance_label(perf, PERF_PROVENANCE, over)
     return init, rows, perf
+
+
+NORMALISED_STATUSES = ("completed_validated", "completed_quick_validated")
+
+
+def add_normalised_metrics(ctx: RunContext, perf: dict, rows: list[dict], flags: list[str]) -> None:
+    """Pass-through and derived metrics for comparing resolutions, catchments
+    and surrogates (formulas in DEFINITIONS["normalised_metrics"])."""
+    sm = ctx.summary or {}
+    perf["launch_delay_s"] = ffloat(sm.get("launch_delay_s"))
+    perf["launch_delay_source"] = sm.get("launch_delay_source")
+    perf["process_runtime_s"] = ffloat(sm.get("process_runtime_s"))
+    perf["process_runtime_source"] = sm.get("process_runtime_source")
+    rows_s = str(sm.get("rsl_data_rows") or "")
+    active = int(rows_s) if rows_s.isdigit() and sm.get("output_status") == "complete" else None
+    grid = ctx.grid or {}
+    perf.update(active_cells=active, cellsize_m=ffloat(grid.get("cellsize")), ncols=first_int(grid.get("ncols")),
+                nrows=first_int(grid.get("nrows")), total_output_bytes=first_int(sm.get("total_output_bytes")),
+                n_outputs=first_int(sm.get("found_outputs")))
+    cpu = perf.get("cpu_total_s")
+    if cpu is not None:
+        perf["cpu_core_hours"] = cpu / 3600.0
+    sim_h = ctx.runtime_s / 3600.0 if ctx.runtime_s else None
+    if ctx.run_status in NORMALISED_STATUSES and sim_h:
+        basis, name = perf["process_runtime_s"], "process_runtime_s"
+        if basis is None:
+            basis, name = ctx.end_to_end_s, "wall_clock_s_fallback"
+            flags.append("runtime_basis_wall_clock_fallback")
+        if basis is not None:
+            perf["runtime_basis"], perf["runtime_basis_s"] = name, basis
+            perf["runtime_s_per_sim_hour"] = basis / sim_h
+            if active:
+                perf["runtime_s_per_sim_hour_per_million_cells"] = perf["runtime_s_per_sim_hour"] / (active / 1e6)
+        if ctx.end_to_end_s is not None:
+            perf["wall_s_per_sim_hour"] = ctx.end_to_end_s / sim_h
+    else:
+        flags.append(f"normalised_metrics_not_computed:{ctx.run_status or 'unknown'}")
+    n_solver = sum(1 for r in rows if r.get("solver_and_overhead_est_s") is not None)
+    if perf.get("timing_qc_status") == "ok" and perf.get("sum_solver_and_overhead_est_s") is not None and n_solver and ctx.frequency_s:
+        perf["solver_est_s_per_sim_hour"] = perf["sum_solver_and_overhead_est_s"] / (n_solver * ctx.frequency_s / 3600.0)
+    if perf.get("mesh_phase_s") is not None and ctx.end_to_end_s:
+        perf["mesh_phase_share"] = perf["mesh_phase_s"] / ctx.end_to_end_s
+        if ctx.mesh_mode == "create":
+            perf["mesh_creation_cost_s"] = perf["mesh_phase_s"]
 
 
 # ---------------------------------------------------------------------------
@@ -750,7 +809,7 @@ def analyse_session(session_dir: Path, out_dir: Path | None = None) -> dict:
             runtime_s=ffloat(sm.get("simulation_runtime_s")) or ffloat(meta.get("simulation_runtime_s")),
             frequency_s=ffloat(sm.get("output_frequency_s")) or ffloat(meta.get("output_frequency_s")),
             expected=expected, mtimes={k: v for k, v in mt.items() if v}, poll_last_change={k: v for k, v in pl.items() if v},
-            summary=sm, flags=flags,
+            summary=sm, flags=flags, grid=(smeta.get("inputs", {}).get("dem", {}) or {}).get("grid") or {},
         )
         launched = (sm.get("execution_status", "not_launched") != "not_launched") if sm else plan_launched
         log_path = runs_dir / rid / "CityCat_Log.txt"
@@ -804,6 +863,18 @@ DEFINITIONS = {
     "solver_and_overhead_est_s": "estimate: output interval minus the estimated write time of the previous file",
     "final_phase_s": "last 'Started writing' to process exit (last RSL, max-depth file, teardown); mixed clocks, runner time floored to 1 s",
     "decomposition_residual_s": "end_to_end_s minus (initialization + output phase + final phase); non-zero by clock resolution and launch overhead",
+    "normalised_metrics": {
+        "basis": "runtime_basis_s = process_runtime_s (OS process exit minus start: excludes the Start-Process launch delay, which reached 0.6-2.4 s on BLADES); if unavailable, wall_clock_s with runtime_basis = wall_clock_s_fallback and flag runtime_basis_wall_clock_fallback. Computed for completed_validated and completed_quick_validated runs only",
+        "launch_delay_s": "process start time (OS) minus the runner clock immediately before Start-Process",
+        "active_cells": "validated RSL row count (summary rsl_data_rows when output_status is complete)",
+        "wall_s_per_sim_hour": "wall_clock_s / (simulation_runtime_s / 3600); includes the launch delay (reference only)",
+        "runtime_s_per_sim_hour": "runtime_basis_s / (simulation_runtime_s / 3600)",
+        "runtime_s_per_sim_hour_per_million_cells": "runtime_s_per_sim_hour / (active_cells / 1e6)",
+        "cpu_core_hours": "cpu_total_s / 3600",
+        "solver_est_s_per_sim_hour": "sum_solver_and_overhead_est_s / (n intervals with an estimate x output_frequency_s / 3600); empty unless timing_qc_status is ok",
+        "mesh_phase_share": "mesh_phase_s / end_to_end_s",
+        "mesh_creation_cost_s": "mesh_phase_s of a mesh_mode=create run (log-measured, +/-1 s); amortised cost per reuse run = mesh_creation_cost_s / number of runs reusing that mesh",
+    },
     "contention_flag": {
         "contended": "another CityCAT process ran, or system CPU excluding CityCAT exceeded the threshold (mean), or minimum free RAM fell below the fraction of physical memory, or hard paging was sustained (thresholds in session_metadata.json settings.contention_thresholds)",
         "not_detected": "all four indicators available, none exceeded",
@@ -845,6 +916,12 @@ DEFINITIONS = {
         "sampled_lower_bound": "minimum of periodic samples (true minimum may be lower)",
         "sampled_system_counter": "system-wide performance counter, sampled every monitor interval",
         "estimate_sampled_system_counter": "sampled system CPU minus the CityCAT process's share of all logical processors (estimate)",
+        "os_process_times": "OS process start and exit times (Windows: creation/exit time, ~16 ms resolution)",
+        "os_process_time_minus_runner_clock": "OS process start time minus the runner's clock before launch",
+        "derived_from_os_process_times": "computed from os_process_times values",
+        "derived_from_exact_stopwatch_fallback": "computed from the stopwatch because the OS process runtime was unavailable",
+        "derived_from_exact_process_counter": "computed from an exact_process_counter value",
+        "derived_from_estimates": "computed from estimate_mtime_minus_log values",
     },
 }
 
